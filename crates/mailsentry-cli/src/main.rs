@@ -1,17 +1,22 @@
 //! MailSentry 設定プログラム (CUI)。
 //!
 //! コマンド体系は docs/specs/05-config-tool-cli.md に準拠する。
-//! `account test` は実装済み (Phase 2)。Jev 疎通確認・振り分けの手動実行・
-//! スケジューラ登録は、対応する Phase (docs/plans/01-mvp-implementation-plan.md)
-//! の実装が終わるまで未実装。
+//! `account test` (Phase 2) / `jev test` (Phase 3) / `run` (Phase 4、
+//! `mailsentry-sorter` と共通の `mailsentry_core::pipeline` を使用) は
+//! 実装済み。スケジューラ登録 (`schedule *`) は Phase 6 で実装予定。
 
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use mailsentry_core::jev_client::{
+    ClassificationQuestion, EmailClassifier, EmailState, JevClassifier,
+};
 use mailsentry_core::models::{NewAccount, NewCategory};
 use mailsentry_core::secret::SecretBox;
-use mailsentry_core::{accounts, categories, db, log as mail_log, settings, MailSentryPaths};
+use mailsentry_core::{
+    accounts, categories, db, lock, log as mail_log, pipeline, settings, CoreError, MailSentryPaths,
+};
 use rusqlite::Connection;
 
 const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
@@ -49,7 +54,7 @@ enum Command {
         #[command(subcommand)]
         action: ScheduleAction,
     },
-    /// 振り分けを手動で1回実行する (Phase 4 で実装予定)
+    /// 振り分けを手動で1回実行する
     Run(RunArgs),
     /// 実行ログの管理
     Log {
@@ -148,7 +153,7 @@ enum JevAction {
     SetKey(SetKeyArgs),
     /// 設定済みの API キーをマスクして表示する
     ShowKey,
-    /// サンプルテキストで疎通確認する (Phase 3 で実装予定)
+    /// サンプルテキストで疎通確認する
     Test,
 }
 
@@ -201,7 +206,7 @@ fn main() -> Result<()> {
         Command::Category { action } => handle_category(&conn, action)?,
         Command::Jev { action } => handle_jev(&conn, &secret_box, action)?,
         Command::Schedule { action } => handle_schedule(action),
-        Command::Run(args) => handle_run(args),
+        Command::Run(args) => handle_run(&paths, &conn, &secret_box, args)?,
         Command::Log { action } => match action {
             LogAction::Show(args) => handle_log(&conn, args)?,
         },
@@ -367,7 +372,29 @@ fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> R
             None => println!("Jev API キーは未設定です"),
         },
         JevAction::Test => {
-            println!("Jev への疎通確認は Phase 3 で実装予定です (未実装)");
+            let encrypted = settings::get(conn, JEV_API_KEY_SETTING)?.context(
+                "Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。",
+            )?;
+            let api_key = secret_box.decrypt(&encrypted)?;
+            let classifier = JevClassifier::new(api_key);
+
+            let state = EmailState {
+                headers: "From: sender@example.com\r\nSubject: Free money now!!!\r\n".to_string(),
+                body: "Click here to claim your prize immediately.".to_string(),
+            };
+            let questions = vec![ClassificationQuestion {
+                category_name: "spam".to_string(),
+                instructions: "Is this email unsolicited spam?".to_string(),
+            }];
+
+            println!("Jev にサンプルメールの分類をリクエストしています...");
+            let answers = classifier
+                .classify(&state, &questions)
+                .context("Jev への疎通確認に失敗しました")?;
+            for a in &answers {
+                println!("  {}: probability={:.3}", a.category_name, a.probability);
+            }
+            println!("疎通確認に成功しました。");
         }
     }
     Ok(())
@@ -378,9 +405,69 @@ fn handle_schedule(action: ScheduleAction) {
     println!("スケジューラ連携は Phase 6 で実装予定です (未実装)");
 }
 
-fn handle_run(args: RunArgs) {
-    let _ = args;
-    println!("振り分けの手動実行は Phase 4 で実装予定です (未実装)");
+fn handle_run(
+    paths: &MailSentryPaths,
+    conn: &Connection,
+    secret_box: &SecretBox,
+    args: RunArgs,
+) -> Result<()> {
+    if !args.once {
+        println!(
+            "注: 常駐デーモンモードは提供していません。1回限りの実行 (--once 相当) を行います。"
+        );
+    }
+
+    let _lock = match lock::acquire(&paths.lock_path()) {
+        Ok(guard) => guard,
+        Err(CoreError::LockHeld) => {
+            bail!("既に振り分け処理が実行中です (別プロセスがロックを保持しています)。");
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let target_accounts = match &args.account {
+        Some(name) => {
+            let account = accounts::find_by_name(conn, name)?
+                .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
+            vec![account]
+        }
+        None => accounts::list_enabled(conn)?,
+    };
+    if target_accounts.is_empty() {
+        println!("処理対象の有効なアカウントがありません。");
+        return Ok(());
+    }
+
+    let sorted_categories = categories::list_enabled_by_priority(conn)?;
+    if sorted_categories.is_empty() {
+        println!("有効なカテゴリが登録されていません。`mailsentry-cli category add` で追加してください。");
+        return Ok(());
+    }
+
+    let jev_key_encrypted = settings::get(conn, JEV_API_KEY_SETTING)?
+        .context("Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。")?;
+    let jev_api_key = secret_box.decrypt(&jev_key_encrypted)?;
+    let classifier = JevClassifier::new(jev_api_key);
+
+    let summary = pipeline::run(
+        conn,
+        secret_box,
+        &target_accounts,
+        &sorted_categories,
+        &classifier,
+        args.dry_run,
+    );
+
+    println!(
+        "完了: 移動 {} 件 / 対象外 {} 件 / エラー {} 件",
+        summary.moved, summary.skipped, summary.errors
+    );
+
+    if summary.errors > 0 {
+        bail!("一部のメールの処理でエラーが発生しました (詳細は上記ログを参照)");
+    }
+
+    Ok(())
 }
 
 fn handle_log(conn: &Connection, args: LogArgs) -> Result<()> {

@@ -2,17 +2,22 @@
 //!
 //! スケジューラ (Windows タスクスケジューラ / Linux cron) から定期的に
 //! 起動され、IMAP メールボックスを走査してカテゴリ別にフォルダへ振り分ける
-//! (docs/specs/04-scheduling.md)。
-//!
-//! **現状 (Phase 1):** 設定ディレクトリの解決・DB 初期化・アカウント一覧取得
-//! までを実装済み。IMAP 接続や Jev 分類、実際の振り分け処理は Phase 2〜4 で
-//! 本クレートに実装する (docs/plans/01-mvp-implementation-plan.md)。
+//! (docs/specs/04-scheduling.md)。処理本体は `mailsentry_core::pipeline` に
+//! 実装されており、`mailsentry-cli run` とも共有している。
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
-use mailsentry_core::{accounts, db, MailSentryPaths};
+use mailsentry_core::jev_client::JevClassifier;
+use mailsentry_core::secret::SecretBox;
+use mailsentry_core::{
+    accounts, categories, db, lock, pipeline, settings, CoreError, MailSentryPaths,
+};
+
+const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
+/// sysexits.h の `EX_TEMPFAIL` (一時的に処理不可) 相当。
+const EXIT_LOCKED: i32 = 75;
 
 #[derive(Parser, Debug)]
 #[command(name = "mailsentry-sorter", version, about)]
@@ -20,41 +25,74 @@ struct Args {
     /// 設定ディレクトリ (既定: ~/.mailsentry)
     #[arg(long)]
     config_dir: Option<PathBuf>,
+    /// 実際の移動を行わず、判定結果のみ表示する
+    #[arg(long)]
+    dry_run: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let paths = match args.config_dir {
+    let paths = match &args.config_dir {
         Some(dir) => MailSentryPaths::with_root(dir),
         None => MailSentryPaths::resolve()?,
     };
     paths.ensure_created()?;
 
-    let conn = db::open(&paths.db_path())?;
-    let enabled_accounts = accounts::list_enabled(&conn)?;
+    // 多重起動防止 (docs/specs/04-scheduling.md #1)。
+    let _lock = match lock::acquire(&paths.lock_path()) {
+        Ok(guard) => guard,
+        Err(CoreError::LockHeld) => {
+            eprintln!("既に別のプロセスが実行中のため、多重起動を防止してスキップしました。");
+            std::process::exit(EXIT_LOCKED);
+        }
+        Err(e) => return Err(e).context("ロックファイルの取得に失敗しました"),
+    };
 
-    if enabled_accounts.is_empty() {
-        eprintln!(
+    let conn = db::open(&paths.db_path())?;
+    let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
+
+    let target_accounts =
+        accounts::list_enabled(&conn).context("アカウント一覧の取得に失敗しました")?;
+    if target_accounts.is_empty() {
+        println!(
             "有効な IMAP アカウントが登録されていません。\
              `mailsentry-cli account add` で追加してください。"
         );
         return Ok(());
     }
 
-    // TODO(Phase 2): IMAP 接続・未処理メール取得
-    // TODO(Phase 3): Jev によるメール分類
-    // TODO(Phase 4): しきい値判定・優先順位解決・IMAP MOVE・ログ記録・ロックファイル
-    println!(
-        "{} 件の有効なアカウントが設定されています。\
-         振り分けロジックは Phase 2 以降で実装予定のため、今回は何も行いません。",
-        enabled_accounts.len()
-    );
-    for account in &enabled_accounts {
+    let sorted_categories =
+        categories::list_enabled_by_priority(&conn).context("カテゴリ一覧の取得に失敗しました")?;
+    if sorted_categories.is_empty() {
         println!(
-            "  - {} ({}:{})",
-            account.name, account.imap_host, account.imap_port
+            "有効なカテゴリが登録されていません。`mailsentry-cli category add` で追加してください。"
         );
+        return Ok(());
+    }
+
+    let jev_key_encrypted = settings::get(&conn, JEV_API_KEY_SETTING)
+        .context("Jev API キー設定の取得に失敗しました")?
+        .context("Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。")?;
+    let jev_api_key = secret_box.decrypt(&jev_key_encrypted)?;
+    let classifier = JevClassifier::new(jev_api_key);
+
+    let summary = pipeline::run(
+        &conn,
+        &secret_box,
+        &target_accounts,
+        &sorted_categories,
+        &classifier,
+        args.dry_run,
+    );
+
+    println!(
+        "完了: 移動 {} 件 / 対象外 {} 件 / エラー {} 件",
+        summary.moved, summary.skipped, summary.errors
+    );
+
+    if summary.errors > 0 {
+        anyhow::bail!("一部のメールの処理でエラーが発生しました (詳細は上記ログを参照)");
     }
 
     Ok(())

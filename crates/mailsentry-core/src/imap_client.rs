@@ -246,8 +246,11 @@ fn quote_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// テスト用の fake IMAP サーバー・接続ヘルパー。`imap_client` 自身のテストに
+/// 加え、`pipeline` モジュールの結合テストからも再利用する
+/// (`crate::imap_client::test_support` として参照する)。
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -255,14 +258,18 @@ mod tests {
 
     /// テスト専用: TLS を介さずプレーンな TCP で接続する
     /// (fake サーバーとのやり取りを検証するため)。
-    fn connect_plain(addr: std::net::SocketAddr) -> Result<ImapConnection<TcpStream>> {
+    pub(crate) fn connect_plain(
+        addr: std::net::SocketAddr,
+        username: &str,
+        password: &str,
+    ) -> Result<ImapConnection<TcpStream>> {
         let tcp = TcpStream::connect(addr)?;
         let mut client = imap::Client::new(tcp);
         client
             .read_greeting()
             .map_err(|e| CoreError::Imap(e.to_string()))?;
         let session = client
-            .login("user@example.com", "hunter2")
+            .login(username, password)
             .map_err(|(e, _client)| CoreError::ImapLogin(e.to_string()))?;
         Ok(ImapConnection { session })
     }
@@ -270,7 +277,7 @@ mod tests {
     /// 最小限の IMAP4rev1 応答を返す fake サーバー。
     /// LOGIN / SELECT / LIST / UID FETCH / UID COPY / UID STORE / EXPUNGE /
     /// LOGOUT に対して、テストが必要とする範囲だけ応答する。
-    fn spawn_fake_server() -> std::net::SocketAddr {
+    pub(crate) fn spawn_fake_server() -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -376,11 +383,21 @@ mod tests {
             .and_then(|i| parts.get(i))
             .copied()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_support::{connect_plain, spawn_fake_server};
+
+    fn connect(addr: std::net::SocketAddr) -> Result<ImapConnection<TcpStream>> {
+        connect_plain(addr, "user@example.com", "hunter2")
+    }
 
     #[test]
     fn login_select_list_and_logout_against_fake_server() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
 
         let folders = conn.list_folders().unwrap();
         assert!(folders.contains(&"INBOX".to_string()));
@@ -396,7 +413,7 @@ mod tests {
     #[test]
     fn fetch_since_uid_parses_envelope_and_body() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
         let messages = conn.fetch_since_uid(1).unwrap();
@@ -412,7 +429,7 @@ mod tests {
     #[test]
     fn folder_exists_true_for_known_folder_false_for_unknown() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
 
         assert!(conn.folder_exists("INBOX").unwrap());
         assert!(!conn.folder_exists("NoSuchFolder").unwrap());
@@ -421,7 +438,7 @@ mod tests {
     #[test]
     fn move_message_to_existing_folder_succeeds() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
         conn.move_message(2, "Junk", false).unwrap();
@@ -430,7 +447,7 @@ mod tests {
     #[test]
     fn move_message_creates_missing_folder_when_allowed() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
         conn.move_message(2, "NewFolder", true).unwrap();
@@ -439,7 +456,7 @@ mod tests {
     #[test]
     fn move_message_fails_when_folder_missing_and_not_allowed() {
         let addr = spawn_fake_server();
-        let mut conn = connect_plain(addr).unwrap();
+        let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
         let err = conn.move_message(2, "NewFolder", false).unwrap_err();

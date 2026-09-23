@@ -51,6 +51,18 @@ pub enum CoreError {
 
     #[error("フォルダ '{folder}' が見つかりません (自動作成は無効になっています)")]
     ImapFolderNotFound { folder: String },
+
+    #[error("Jev API エラー: {0}")]
+    Jev(String),
+
+    #[error("Jev API の認証に失敗しました (API キーを確認してください)")]
+    JevAuth,
+
+    #[error("Jev API のレート制限に達しました")]
+    JevRateLimited,
+
+    #[error("既に別のプロセスが実行中です (ロックファイルを取得できませんでした)")]
+    LockHeld,
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

@@ -51,30 +51,50 @@ EXPUNGE/LOGOUT に応答) に対する結合テストを 6 件追加、mailsentr
 沿った手動確認が必要 (RFC 2047 ヘッダーデコードや Gmail 固有のラベル
 挙動など、Phase 3 以降で対応する既知の未検証事項も記載)。
 
-## Phase 3: Jev クライアント
+## Phase 3: Jev クライアント — 完了 (2026-09-23)
 
-- [ ] `EmailClassifier` trait 定義
-- [ ] 公式ドキュメントで API スキーマを再確認し、`JevClassifier` 実装
-- [ ] `MockClassifier` (固定/シナリオ応答) を用いたユニットテスト
-- [ ] レート制限・リトライ・エラーハンドリングの実装
+- [x] `EmailClassifier` trait 定義 (`mailsentry-core::jev_client`)
+- [x] `JevClassifier` 実装 (公開情報から組み立てた暫定スキーマ。実際の
+  TypeSafe AI 公式ドキュメントとの突合はまだ行っていないため、実運用前に
+  必須で再確認すること。docs/specs/03-classification-jev.md の注意書き参照)
+- [x] `MockClassifier` (固定応答) を実装し、IMAP 未接続でもロジックをテスト可能に
+- [x] レート制限 (429) はリトライ、認証エラー (401/403) は即時失敗、
+  5xx/ネットワークエラーはリトライ (指数バックオフ、既定3回) を実装
 
-## Phase 4: 振り分けロジック (mailsentry-sorter)
+fake HTTP サーバーによる結合テストを6件追加 (成功レスポンス解析、認証
+エラーの即時失敗、レート制限からのリトライ成功、リトライ上限到達、
+質問0件時のネットワーク呼び出し省略、モック分類器)。加えて、しきい値
+判定・優先順位解決を担う `mailsentry-core::sorting` モジュールも実装
+(5テスト)。mailsentry-core のテストは計 47 件。
 
-- [ ] ロックファイルによる多重起動防止
-- [ ] アカウント/カテゴリ設定の読込 → Jev 呼び出し → しきい値判定 →
-  優先順位解決 → IMAP MOVE の一連の処理を実装
-- [ ] `classification_log` への記録
-- [ ] `--dry-run` オプション
+## Phase 4: 振り分けロジック (mailsentry-sorter) — 完了 (2026-09-23)
 
-## Phase 5: 設定プログラム (mailsentry-cli)
+- [x] ロックファイルによる多重起動防止 (`mailsentry-core::lock`。PID・
+  開始時刻を記録し、30分以上経過した陳腐化ロックは奪取する。
+  `mailsentry-sorter`/`mailsentry-cli run` 共通)
+- [x] アカウント/カテゴリ設定の読込 → Jev 呼び出し → しきい値判定 →
+  優先順位解決 → IMAP MOVE の一連の処理を実装 (`mailsentry-core::pipeline`)
+- [x] `classification_log` への記録
+- [x] `--dry-run` オプション (DB 書き込み・実際の移動を行わず結果のみ表示)
 
-- [x] `account` / `category` / `jev` / `log` サブコマンド実装 (Phase 1 で前倒し実装済み。
-  `account test` は IMAP 未実装のためスタブ)
+UID 進捗 (`accounts.last_uid`) は「連続して成功 (moved/skipped) した」
+末尾まで進め、分類/移動エラー発生時点でそのアカウントの処理を打ち切って
+次回再試行できるようにする方針とした (詳細は `pipeline.rs` 冒頭のコメント
+参照)。fake IMAP サーバー + `MockClassifier` による結合テストを5件追加
+(移動/対象外/dry-run/エラー時の停止/処理済みUIDの再取得防止)。
+mailsentry-core のテストは計 56 件。ロック・振り分け・エラー時の終了
+コード (75 = 多重起動) を実機で動作確認済み。
+
+## Phase 5: 設定プログラム (mailsentry-cli) — 完了 (2026-09-23)
+
+- [x] `account` / `category` / `jev` / `log` サブコマンド実装 (Phase 1 で前倒し実装済み)
 - [x] 初回起動時のディレクトリ・DB 初期化 (Phase 1 で前倒し実装済み)
 - [ ] 既定 `spam` カテゴリの自動投入 (`categories::ensure_default_spam_category`
-  は実装済みだが未配線。IMAP フォルダ一覧取得 (Phase 2) が前提のため、
-  `Junk`/`Spam` らしきフォルダ名を提案する UX と合わせて Phase 2 以降で配線する)
-- [ ] `run --once` (手動実行) 実装
+  は実装済みだが未配線。IMAP フォルダ一覧取得と組み合わせて
+  `Junk`/`Spam` らしきフォルダ名を提案する UX は将来の改善候補とする
+  (必須機能ではなく、`category add` で手動登録すれば代替可能なため MVP としては許容))
+- [x] `run --once` (手動実行、`mailsentry-sorter` と共通の `pipeline` を使用) 実装
+- [x] `account test` (Phase 2)・`jev test` (Phase 3) の配線も完了
 
 ## Phase 6: スケジューラ連携
 
