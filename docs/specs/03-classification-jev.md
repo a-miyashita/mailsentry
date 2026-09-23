@@ -38,6 +38,13 @@ pub trait EmailClassifier {
 - 認証: `Authorization: Bearer <API_KEY>`
 - モデル: `"jev-latest"`
 - `state`: 対象メールのヘッダー抜粋 + 本文 (改行区切りで連結)。
+  IMAP で取得した生バイト列を `email_text::build_email_state` (`mail-parser`)
+  で MIME 解釈してから渡す。ヘッダーは From / Reply-To / To / Subject / Date を
+  RFC 2047 デコードして、Return-Path / Authentication-Results / Received-SPF を
+  そのまま、添付ファイル名を `Attachments:` として含める (表示名と送信元
+  ドメインの食い違いなど、なりすまし判定の材料にする)。本文は文字コード・
+  転送エンコーディングをデコードしたプレーンテキスト (HTML のみの場合は
+  テキスト化)。
   32,000 トークンのコンテキストウィンドウに収まるよう、本文は
   文字数ベースで簡易的に切り詰める (`EmailState::to_state_text`)。
 - `questions`: 有効な `categories` の各行を 1 つの `noul` (二値確率) 質問に

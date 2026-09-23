@@ -9,6 +9,7 @@
 pub mod accounts;
 pub mod categories;
 pub mod db;
+pub mod email_text;
 pub mod error;
 pub mod imap_client;
 pub mod jev_client;

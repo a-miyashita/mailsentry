@@ -50,10 +50,11 @@ pub struct FetchedMessage {
     pub message_id: Option<String>,
     pub subject: Option<String>,
     pub from: Option<String>,
-    /// ヘッダー部分 (`BODY.PEEK[HEADER]`)。
-    pub header: String,
-    /// 本文部分 (`BODY.PEEK[TEXT]`)。
-    pub body: String,
+    /// ヘッダー部分 (`BODY.PEEK[HEADER]`) の生バイト列。
+    /// 文字コードの解釈は `email_text` に任せるため文字列化しない。
+    pub header: Vec<u8>,
+    /// 本文部分 (`BODY.PEEK[TEXT]`) の生バイト列。
+    pub body: Vec<u8>,
 }
 
 /// TLS (rustls) 経由で IMAP サーバーに接続し、ログインする。
@@ -179,8 +180,8 @@ impl<T: Read + Write> ImapConnection<T> {
                     message_id: envelope.and_then(envelope_message_id),
                     subject: envelope.and_then(envelope_subject),
                     from: envelope.and_then(envelope_from),
-                    header: fetch.header().map(decode_lossy).unwrap_or_default(),
-                    body: fetch.text().map(decode_lossy).unwrap_or_default(),
+                    header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+                    body: fetch.text().map(<[u8]>::to_vec).unwrap_or_default(),
                 });
             }
         }
@@ -510,8 +511,8 @@ mod tests {
         assert_eq!(msg.uid, 2);
         assert_eq!(msg.subject.as_deref(), Some("hello"));
         assert_eq!(msg.from.as_deref(), Some("Alice <alice@example.com>"));
-        assert!(msg.header.contains("Subject: hello"));
-        assert!(msg.body.contains("This is the body."));
+        assert!(String::from_utf8_lossy(&msg.header).contains("Subject: hello"));
+        assert!(String::from_utf8_lossy(&msg.body).contains("This is the body."));
     }
 
     fn many(uids: &[u32]) -> Vec<FakeMessage> {

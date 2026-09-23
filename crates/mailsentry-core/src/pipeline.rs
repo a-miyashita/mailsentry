@@ -41,11 +41,10 @@ use std::io::{Read, Write};
 
 use rusqlite::Connection;
 
+use crate::email_text::build_email_state;
 use crate::error::Result;
 use crate::imap_client::{self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo};
-use crate::jev_client::{
-    ClassificationAnswer, ClassificationQuestion, EmailClassifier, EmailState,
-};
+use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClassifier};
 use crate::models::{Account, Category, NewLogEntry};
 use crate::processed::{self, ProcessedRanges};
 use crate::secret::SecretBox;
@@ -304,10 +303,7 @@ fn handle_message<T: Read + Write>(
     ctx: &ClassificationContext<'_>,
     message: &FetchedMessage,
 ) -> Result<MessageOutcome> {
-    let state = EmailState {
-        headers: message.header.clone(),
-        body: message.body.clone(),
-    };
+    let state = build_email_state(&message.header, &message.body);
 
     let answers = match ctx.classifier.classify(&state, ctx.questions) {
         Ok(answers) => answers,
@@ -334,7 +330,7 @@ fn handle_message<T: Read + Write>(
     let resolved = sorting::resolve_category(ctx.categories, &answers);
 
     if ctx.dry_run {
-        print_dry_run(message.uid, resolved.as_ref());
+        print_dry_run(message.uid, resolved.as_ref(), &answers);
         return Ok(match resolved {
             Some(_) => MessageOutcome::Moved,
             None => MessageOutcome::Skipped,
@@ -391,7 +387,7 @@ fn handle_message<T: Read + Write>(
     }
 }
 
-fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>) {
+fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>, answers: &[ClassificationAnswer]) {
     match resolved {
         Some(r) => println!(
             "  [dry-run] UID {uid}: '{}' に一致 (確率 {:.2}) -> '{}' へ移動予定",
@@ -399,6 +395,20 @@ fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>) {
         ),
         None => println!("  [dry-run] UID {uid}: 一致するカテゴリなし (振り分けなし)"),
     }
+    println!("    判定確率: {}", format_answers(answers));
+}
+
+fn format_answers(answers: &[ClassificationAnswer]) -> String {
+    if answers.is_empty() {
+        return "(なし)".to_string();
+    }
+    let mut sorted: Vec<&ClassificationAnswer> = answers.iter().collect();
+    sorted.sort_by(|a, b| a.category_name.cmp(&b.category_name));
+    sorted
+        .iter()
+        .map(|a| format!("{}={:.2}", a.category_name, a.probability))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn record_log(
@@ -431,6 +441,23 @@ fn record_log(
 mod tests {
     use super::*;
     use crate::db;
+    use crate::jev_client::EmailState;
+
+    #[test]
+    fn format_answers_lists_all_probabilities_sorted_by_name() {
+        let answers = vec![
+            ClassificationAnswer {
+                category_name: "spam".to_string(),
+                probability: 0.3,
+            },
+            ClassificationAnswer {
+                category_name: "invoice".to_string(),
+                probability: 0.05,
+            },
+        ];
+        assert_eq!(format_answers(&answers), "invoice=0.05, spam=0.30");
+        assert_eq!(format_answers(&[]), "(なし)");
+    }
     use crate::error::CoreError;
     use crate::imap_client::test_support::{connect_plain, spawn_fake_server, FakeMessage};
     use crate::jev_client::MockClassifier;
