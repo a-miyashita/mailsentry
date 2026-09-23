@@ -118,12 +118,22 @@ mailsentry-core のテストは計 56 件。ロック・振り分け・エラー
 不用意に変更しないため未実施。ユーザー環境での実行時に確認すること
 (Phase 7 の実機確認と合わせて実施を推奨)。
 
-## Phase 7: 結合テスト・パッケージング
+## Phase 7: 結合テスト・パッケージング — ドキュメント/配布整備は完了、実機 E2E は未実施 (2026-09-23)
 
-- [ ] 実際の IMAP アカウント (Gmail/その他) を用いた E2E 確認
-- [ ] Windows/Linux 向けバイナリのビルド・配布方法整備
-  (`cargo-dist` 等の検討)
-- [ ] README・利用者向けセットアップ手順の整備
+- [ ] 実際の IMAP アカウント (Gmail/その他) を用いた E2E 確認 — 開発環境に
+  実アカウント・実 Jev API キーが無いため未実施。ユーザー環境での実施が必要
+  ([docs/specs/06-imap-manual-verification.md](../specs/06-imap-manual-verification.md) 参照)
+- [x] Windows/Linux 向けバイナリのビルド・配布方法整備
+  (`cargo-dist` 等の外部ツールは導入せず、`.github/workflows/release.yml`
+  で `cargo build --release` + `actions/upload-artifact` によるシンプルな
+  構成とした。GitHub Releases への自動アップロードはリポジトリ公開時に
+  別途配線する)
+- [x] README・利用者向けセットアップ手順の整備
+  ([docs/specs/07-user-guide.md](../specs/07-user-guide.md) を新規作成)
+
+`cargo build --release --workspace` の成果物を `ldd` で確認したところ、
+Linux では `libc`/`libm`/`libgcc_s` 以外の動的ライブラリに依存しない
+(SQLite・TLS とも静的リンクできている。ADR-0001 の狙い通り)。
 
 ## Phase 8 (将来, Phase 2 スコープ)
 

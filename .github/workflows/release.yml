@@ -1,0 +1,63 @@
+name: Release
+
+# バージョンタグ (v*) の push、または手動実行でリリース用バイナリを
+# ビルドし、ワークフロー成果物としてアップロードする
+# (docs/plans/01-mvp-implementation-plan.md Phase 7)。
+# GitHub Releases への自動アップロードは、実際にリポジトリを公開する
+# 段階で別途配線する (現時点では artifact のダウンロードで代替)。
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_name: mailsentry-linux-x86_64
+          - os: windows-latest
+            asset_name: mailsentry-windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --verbose
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp target/release/mailsentry-sorter target/release/mailsentry-cli dist/
+          cp README.md dist/
+          tar czf ${{ matrix.asset_name }}.tar.gz -C dist .
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/mailsentry-sorter.exe dist/
+          Copy-Item target/release/mailsentry-cli.exe dist/
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.asset_name }}.zip"
+
+      - name: Upload artifact (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}.tar.gz
+
+      - name: Upload artifact (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}.zip

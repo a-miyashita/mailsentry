@@ -6,6 +6,8 @@ IMAP 接続でメールを分類 (迷惑メール等) し、カテゴリごと�
 - 仕様: [`docs/specs/`](docs/specs/)
 - 実装プラン: [`docs/plans/`](docs/plans/)
 - 設計判断の記録 (ADR): [`docs/adrs/`](docs/adrs/)
+- 利用者向けセットアップ手順 (ビルド不要、配布バイナリを使う場合):
+  [`docs/specs/07-user-guide.md`](docs/specs/07-user-guide.md)
 
 ## 構成
 
@@ -27,6 +29,12 @@ cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`cargo build --release --workspace` でビルドしたバイナリは、Linux では
+`libc`/`libm`/`libgcc_s` 以外の動的ライブラリに依存しない (`ldd` で確認済み。
+SQLite・TLS とも静的リンク、[ADR-0001](docs/adrs/0001-storage-engine.md))。
+Windows/Linux 向けのビルド・配布は `.github/workflows/release.yml`
+(バージョンタグ push または手動実行) で行う。
 
 ## 使い方 (現状の実装範囲)
 
