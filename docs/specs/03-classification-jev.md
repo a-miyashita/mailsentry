@@ -2,8 +2,9 @@
 
 ## 1. 抽象インタフェース
 
-Jev の API が新しくスキーマ変更の可能性が高いため、`mailsentry-core::jev_client`
-に以下のような trait を定義し、実装を差し替え可能にする。
+`mailsentry-core::jev_client` に以下の trait を定義し、実装を差し替え可能に
+している。振り分けプログラムは同期処理 (IMAP クライアントも同期) のため、
+trait も同期 (非 async) にしてある。
 
 ```rust
 pub struct ClassificationQuestion {
@@ -16,28 +17,31 @@ pub struct ClassificationAnswer {
     pub probability: f64, // 0.0..=1.0
 }
 
-#[async_trait::async_trait]
 pub trait EmailClassifier {
-    async fn classify(
+    fn classify(
         &self,
-        email_state: &EmailState,        // 正規化済みヘッダー+本文
+        state: &EmailState,              // ヘッダー抜粋 + 本文
         questions: &[ClassificationQuestion],
-    ) -> Result<Vec<ClassificationAnswer>, ClassifyError>;
+    ) -> Result<Vec<ClassificationAnswer>>;
 }
 ```
 
-`JevClassifier` (本番実装) と `MockClassifier` (テスト用) の 2 実装を用意する。
+`JevClassifier` (本番実装、`reqwest::blocking` + `rustls`) と
+`MockClassifier` (固定応答を返すテスト用実装) の 2 実装を用意している。
 
-## 2. Jev へのリクエスト構成 (現時点の調査結果に基づく暫定案)
+## 2. Jev へのリクエスト/レスポンス構成
 
-- エンドポイント: `POST https://api.typesafe.ai/v1/systemone` (要再検証)
-- 認証: `Authorization: Bearer <API_KEY>` (Cloudflare AI Gateway 経由の場合は
-  アカウント ID ヘッダーも必要になる可能性がある)
-- モデル: `"jev-latest"` 等のモデル識別子
-- `state`: 対象メールのヘッダー (From/Subject/Date 等抜粋) + 本文。
-  32,000 トークンのコンテキストウィンドウに収まるよう、長大な本文は切り詰め/要約する。
-- `questions`: 有効な `categories` テーブルの各行を 1 つの `Noul` (二値確率) 質問に
-  変換する。1 メールにつき Jev への呼び出しは 1 回 (質問はまとめて渡す想定)。
+**2026-09-23 に実際の API (実 API キー) に対してリクエストを送り、
+下記の形式で正しく動作することを確認済み。**
+
+- エンドポイント: `POST https://api.typesafe.ai/v1/systemone`
+- 認証: `Authorization: Bearer <API_KEY>`
+- モデル: `"jev-latest"`
+- `state`: 対象メールのヘッダー抜粋 + 本文 (改行区切りで連結)。
+  32,000 トークンのコンテキストウィンドウに収まるよう、本文は
+  文字数ベースで簡易的に切り詰める (`EmailState::to_state_text`)。
+- `questions`: 有効な `categories` の各行を 1 つの `noul` (二値確率) 質問に
+  変換する。1 メールにつき Jev への呼び出しは 1 回 (質問はまとめて渡す)。
 
   ```json
   {
@@ -50,12 +54,30 @@ pub trait EmailClassifier {
   }
   ```
 
-- レスポンス: `answers` オブジェクトの中に、質問キーごとの確率が返る想定。
+- レスポンス (実際の形式。**注意: 各質問キーの直下に確率がオブジェクトではなく
+  数値として直接入る**):
 
-> **実装時の必須確認事項:** 上記は公開されているブログ記事・Cloudflare AI
-> ドキュメント・製品サイトの記述から組み立てた暫定仕様であり、TypeSafe AI 公式の
-> API リファレンスとフィールド名・認証ヘッダー・エラーレスポンス形式を必ず突合
-> すること。
+  ```json
+  {
+    "model": "jev-1.13.0",
+    "answers": {
+      "spam": { "type": "noul", "noul": 0.98 }
+    },
+    "usage": { "input_tokens": 296, "output_tokens": 20 }
+  }
+  ```
+
+  実装時の初期バージョンでは `"noul": {"probability": 0.98}` という
+  ネストしたオブジェクトを想定しており (公開ブログ記事等からの類推)、
+  実際に叩いたところ `error decoding response body` で失敗した。
+  `JevAnswer.noul` を `Option<f64>` (直接の数値) に修正して解決している
+  (`mailsentry-core::jev_client` 参照)。
+
+> **未確認事項:** `choice`/`score` 型の質問のレスポンス形式、401/403/429 時の
+> エラーボディの形式、実際のレート制限値は未確認 (今回は `noul` 型の成功
+> レスポンスのみ実機確認した)。想定外のエラーに遭遇した場合は
+> `CoreError::Jev` のメッセージにレスポンス本文の抜粋が含まれるので、
+> それを手がかりに `jev_client.rs` を更新すること。
 
 ## 3. しきい値判定とカテゴリ解決
 

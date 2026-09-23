@@ -67,8 +67,7 @@ cargo run -p mailsentry-cli -- schedule uninstall
 
 MVP のコマンド一式は実装済み。実アカウントに対する IMAP 疎通確認の手順は
 [docs/specs/06-imap-manual-verification.md](docs/specs/06-imap-manual-verification.md)
-を参照。Jev の実際の API スキーマは未検証のため、実運用前に
-[docs/specs/03-classification-jev.md](docs/specs/03-classification-jev.md)
-の注意書きに従って公式ドキュメントと突合すること。`schedule install` の
-実際の登録 (crontab への書き込み・Windows での動作) は開発環境では
-未検証のため、利用前に一度お手元の環境で動作確認すること。
+を参照。Jev API は `noul` 型質問での実リクエスト/レスポンスを実機確認済み
+([docs/specs/03-classification-jev.md](docs/specs/03-classification-jev.md) #2)。
+`schedule install` の実際の登録 (crontab への書き込み・Windows での動作) は
+開発環境では未検証のため、利用前に一度お手元の環境で動作確認すること。

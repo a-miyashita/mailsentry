@@ -128,14 +128,12 @@ struct JevResponse {
     answers: HashMap<String, JevAnswer>,
 }
 
+/// 実際の Jev API のレスポンスでは、`noul` (二値確率) 質問の結果は
+/// `{"type":"noul","noul":0.98}` のように確率がそのまま数値で入っている
+/// (2026-09-23、実 API に対して確認済み。ネストしたオブジェクトではない)。
 #[derive(Deserialize, Debug)]
 struct JevAnswer {
-    noul: Option<JevNoul>,
-}
-
-#[derive(Deserialize, Debug)]
-struct JevNoul {
-    probability: f64,
+    noul: Option<f64>,
 }
 
 impl EmailClassifier for JevClassifier {
@@ -201,17 +199,23 @@ impl JevClassifier {
             return Err(CoreError::Jev(format!("HTTP {status}: {body}")));
         }
 
-        let parsed: JevResponse = response
-            .json()
-            .map_err(|e| CoreError::Jev(format!("レスポンスの解析に失敗しました: {e}")))?;
+        let body_text = response
+            .text()
+            .map_err(|e| CoreError::Jev(format!("レスポンス本文の取得に失敗しました: {e}")))?;
+        let parsed: JevResponse = serde_json::from_str(&body_text).map_err(|e| {
+            CoreError::Jev(format!(
+                "レスポンスの解析に失敗しました: {e} (本文: {})",
+                truncate_for_error(&body_text)
+            ))
+        })?;
 
         Ok(parsed
             .answers
             .into_iter()
             .filter_map(|(name, answer)| {
-                answer.noul.map(|n| ClassificationAnswer {
+                answer.noul.map(|probability| ClassificationAnswer {
                     category_name: name,
-                    probability: n.probability,
+                    probability,
                 })
             })
             .collect())
@@ -222,6 +226,18 @@ impl JevClassifier {
 /// (docs/specs/03-classification-jev.md #4)。
 fn is_retryable(err: &CoreError) -> bool {
     matches!(err, CoreError::Jev(_) | CoreError::JevRateLimited)
+}
+
+/// エラーメッセージに埋め込むレスポンス本文を、長すぎる場合に切り詰める。
+fn truncate_for_error(body: &str) -> String {
+    const MAX_LEN: usize = 500;
+    if body.len() <= MAX_LEN {
+        body.to_string()
+    } else {
+        let mut truncated: String = body.chars().take(MAX_LEN).collect();
+        truncated.push_str("...(truncated)");
+        truncated
+    }
 }
 
 /// テスト・ドライラン用のモック実装。常に固定の判定結果を返す。
@@ -333,7 +349,7 @@ mod tests {
 
     #[test]
     fn classify_parses_successful_response() {
-        let body = r#"{"model":"jev-1.0.0","answers":{"spam":{"noul":{"probability":0.92}}}}"#;
+        let body = r#"{"model":"jev-1.0.0","answers":{"spam":{"type":"noul","noul":0.92}}}"#;
         let (endpoint, requests) = spawn_fake_server(vec![(200, body.to_string())]);
 
         let classifier = JevClassifier::new("test-key").with_endpoint(endpoint);
@@ -372,7 +388,7 @@ mod tests {
 
     #[test]
     fn classify_retries_on_rate_limit_then_succeeds() {
-        let body = r#"{"answers":{"spam":{"noul":{"probability":0.4}}}}"#;
+        let body = r#"{"answers":{"spam":{"type":"noul","noul":0.4}}}"#;
         let (endpoint, requests) =
             spawn_fake_server(vec![(429, "{}".to_string()), (200, body.to_string())]);
 
@@ -403,6 +419,23 @@ mod tests {
             .classify(&sample_state(), &sample_questions())
             .unwrap_err();
         assert!(matches!(err, CoreError::Jev(_)));
+    }
+
+    #[test]
+    fn classify_error_includes_response_body_snippet_on_parse_failure() {
+        // 2026-09-23 に実 API で実際に踏んだ不具合 (レスポンス形状の想定違い) の
+        // 再発防止と、エラーメッセージにデバッグ用の本文が出ることを確認する。
+        let (endpoint, _requests) = spawn_fake_server(vec![(200, "not json".to_string())]);
+        let classifier = JevClassifier::new("test-key")
+            .with_endpoint(endpoint)
+            .with_max_attempts(1);
+
+        let err = classifier
+            .classify(&sample_state(), &sample_questions())
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("レスポンスの解析に失敗しました"));
+        assert!(message.contains("not json"));
     }
 
     #[test]

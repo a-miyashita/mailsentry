@@ -46,8 +46,9 @@ LLM のように文章を生成するのではなく、状態 (state) と型付�
   - https://pydantic.dev/docs/ai/models/typesafe/
 
 > **注意:** Jev はサービス開始直後であり、API スキーマ・認証方式・料金体系は
-> 変更される可能性が高い。実装フェーズに入る前に必ず公式ドキュメントで
-> 最新のリクエスト/レスポンス形式を再確認すること。本設計では
+> 変更される可能性がある。`noul` 型質問でのリクエスト/レスポンス形式は
+> 実 API に対して確認済みだが (2026-09-23、[03-classification-jev.md](03-classification-jev.md) #2)、
+> `choice`/`score` 型やエラーレスポンスの形式は未確認。本設計では
 > [03-classification-jev.md](03-classification-jev.md) に記載の抽象インタフェース
 > (trait) を介して呼び出すことで、API 変更の影響を core crate 内に閉じ込める。
 
