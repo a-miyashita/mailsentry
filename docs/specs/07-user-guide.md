@@ -25,7 +25,13 @@ mailsentry-cli account add --name work --host imap.example.com --username you@ex
 # 接続確認
 mailsentry-cli account test work
 
-# 分類カテゴリを追加 (迷惑メール以外にも自由に追加できる)
+# 組み込みプリセットからカテゴリを追加 (判定基準の文面を自分で書かなくてよい)
+mailsentry-cli category preset list
+mailsentry-cli category preset add spam --target-folder Spam
+# 同梱の文面が改善されたら、未編集のプリセット由来カテゴリを最新化できる
+mailsentry-cli category preset sync
+
+# 分類カテゴリを自分で追加 (迷惑メール以外にも自由に追加できる)
 mailsentry-cli category add --name newsletter --target-folder Newsletters \
   --instructions "This is a marketing newsletter the recipient subscribed to."
 

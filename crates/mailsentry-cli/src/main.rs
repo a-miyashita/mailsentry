@@ -14,7 +14,8 @@ use mailsentry_core::jev_client::{
 use mailsentry_core::models::{NewAccount, NewCategory};
 use mailsentry_core::secret::SecretBox;
 use mailsentry_core::{
-    accounts, categories, db, lock, log as mail_log, pipeline, settings, CoreError, MailSentryPaths,
+    accounts, categories, db, lock, log as mail_log, pipeline, presets, settings, CoreError,
+    MailSentryPaths,
 };
 use rusqlite::Connection;
 
@@ -109,6 +110,41 @@ enum CategoryAction {
     Remove {
         name: String,
     },
+    /// 組み込みのプリセット (検証済みの判定基準つきテンプレート) の利用
+    Preset {
+        #[command(subcommand)]
+        action: PresetAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PresetAction {
+    /// 利用できるプリセットの一覧を表示する
+    List,
+    /// プリセットから新しいカテゴリを追加する
+    Add(PresetAddArgs),
+    /// プリセット由来のカテゴリの指示文を最新の文面へ更新する
+    /// (自分で編集した指示文は `--force` を付けない限り上書きしない)
+    Sync {
+        /// 編集済みの指示文も含めて上書きする
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+struct PresetAddArgs {
+    /// プリセット ID (`category preset list` で確認)
+    id: String,
+    /// カテゴリ名 (既定: プリセット ID)
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    target_folder: Option<String>,
+    #[arg(long)]
+    threshold: Option<f64>,
+    #[arg(long)]
+    priority: Option<i64>,
 }
 
 #[derive(Args, Debug)]
@@ -370,6 +406,66 @@ fn handle_category(conn: &Connection, action: CategoryAction) -> Result<()> {
                 bail!("カテゴリ '{name}' は見つかりませんでした");
             }
             println!("カテゴリ '{name}' を削除しました");
+        }
+        CategoryAction::Preset { action } => handle_preset(conn, action)?,
+    }
+    Ok(())
+}
+
+fn handle_preset(conn: &Connection, action: PresetAction) -> Result<()> {
+    match action {
+        PresetAction::List => {
+            for p in presets::PRESETS {
+                println!(
+                    "{:<12} folder={:<10} threshold={:<4} priority={:<4} {}",
+                    p.id,
+                    p.default_target_folder,
+                    p.default_threshold,
+                    p.default_priority,
+                    p.description
+                );
+            }
+        }
+        PresetAction::Add(args) => {
+            let preset = presets::find(&args.id)
+                .ok_or_else(|| CoreError::PresetNotFound(args.id.clone()))?;
+            let name = args.name.clone().unwrap_or_else(|| preset.id.to_string());
+            presets::add(
+                conn,
+                preset,
+                &presets::PresetOverrides {
+                    name: args.name,
+                    target_folder: args.target_folder,
+                    threshold: args.threshold,
+                    priority: args.priority,
+                },
+            )?;
+            println!(
+                "プリセット '{}' からカテゴリ '{name}' を追加しました",
+                preset.id
+            );
+        }
+        PresetAction::Sync { force } => {
+            let outcomes = presets::sync(conn, force)?;
+            if outcomes.is_empty() {
+                println!("プリセット由来のカテゴリはありません。");
+            }
+            for o in outcomes {
+                let label = match o.status {
+                    presets::SyncStatus::UpToDate => "最新です",
+                    presets::SyncStatus::Updated => "指示文を更新しました",
+                    presets::SyncStatus::SkippedCustomized => {
+                        "指示文を編集済みのためスキップしました (上書きするには --force)"
+                    }
+                    presets::SyncStatus::SkippedUnknownPreset => {
+                        "組み込みプリセットに存在しないためスキップしました"
+                    }
+                };
+                println!(
+                    "{} (プリセット '{}'): {label}",
+                    o.category_name, o.preset_id
+                );
+            }
         }
     }
     Ok(())

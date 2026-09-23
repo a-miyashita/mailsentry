@@ -61,6 +61,12 @@ pub enum CoreError {
     #[error("Jev API のレート制限に達しました")]
     JevRateLimited,
 
+    #[error("プリセット '{0}' は存在しません (`category preset list` で一覧を確認できます)")]
+    PresetNotFound(String),
+
+    #[error("カテゴリ '{0}' は既に存在します (`--name` で別名を指定するか、既存のカテゴリを編集/削除してください)")]
+    CategoryExists(String),
+
     #[error("既に別のプロセスが実行中です (ロックファイルを取得できませんでした)")]
     LockHeld,
 }

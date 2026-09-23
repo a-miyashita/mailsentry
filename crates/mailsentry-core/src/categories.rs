@@ -90,30 +90,6 @@ pub fn delete_by_name(conn: &Connection, name: &str) -> Result<usize> {
     Ok(conn.execute("DELETE FROM categories WHERE name = ?1", params![name])?)
 }
 
-/// 初回セットアップ時に既定の `spam` カテゴリが無ければ投入する
-/// (docs/specs/02-data-model.md #3)。既に存在する場合は何もしない。
-pub fn ensure_default_spam_category(conn: &Connection, target_folder: &str) -> Result<()> {
-    if find_by_name(conn, "spam")?.is_some() {
-        return Ok(());
-    }
-    insert(
-        conn,
-        &NewCategory {
-            name: "spam".to_string(),
-            jev_instructions: Some(
-                "This email is unsolicited bulk/junk mail (spam) that the recipient did not \
-                 request and would not want in their inbox."
-                    .to_string(),
-            ),
-            target_folder: target_folder.to_string(),
-            threshold: 0.5,
-            priority: 0,
-            create_folder_if_missing: true,
-        },
-    )?;
-    Ok(())
-}
-
 const SELECT_COLUMNS: &str = "SELECT id, name, rule_type, jev_instructions, target_folder, \
      threshold, priority, create_folder_if_missing, enabled";
 
@@ -169,18 +145,6 @@ mod tests {
         let enabled = list_enabled_by_priority(&conn).unwrap();
         assert_eq!(enabled.len(), 1);
         assert_eq!(enabled[0].name, "b");
-    }
-
-    #[test]
-    fn ensure_default_spam_category_is_idempotent() {
-        let conn = db::open_in_memory().unwrap();
-        ensure_default_spam_category(&conn, "Junk").unwrap();
-        ensure_default_spam_category(&conn, "Junk").unwrap();
-
-        let categories = list(&conn).unwrap();
-        assert_eq!(categories.len(), 1);
-        assert_eq!(categories[0].name, "spam");
-        assert_eq!(categories[0].target_folder, "Junk");
     }
 
     #[test]

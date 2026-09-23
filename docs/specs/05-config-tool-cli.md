@@ -15,6 +15,9 @@ mailsentry-cli category add             # カテゴリ追加 (名前/説明/し�
 mailsentry-cli category list
 mailsentry-cli category edit <name>
 mailsentry-cli category remove <name>
+mailsentry-cli category preset list     # 組み込みプリセットの一覧 (ADR-0005)
+mailsentry-cli category preset add <id> [--name N] [--target-folder F] [--threshold T] [--priority P]
+mailsentry-cli category preset sync [--force]   # 未編集のプリセット由来カテゴリの指示文を最新化
 
 mailsentry-cli jev set-key [--key <key>]  # Jev API キー設定 (--key 省略時は対話的にマスク入力)
 mailsentry-cli jev show-key             # マスク表示のみ (例: sk-a****bcd)
@@ -34,8 +37,9 @@ mailsentry-cli log show [--account <name>] [--limit N]
 ## 2. 初回起動時の挙動
 
 - `~/.mailsentry` が存在しない場合は作成し、DB を初期化 (マイグレーション適用)。
-- 既定カテゴリとして `spam` を投入 (target_folder は後述の IMAP フォルダ一覧取得後、
-  `Junk`/`Spam` らしき名前を提案し、ユーザーに確認を求める)。
+- 既定カテゴリの自動投入は現状行わない。`category preset add spam` で `spam`
+  プリセットを追加する (ADR-0005)。フォルダ名の提案・確認を伴う対話的な
+  自動投入は未実装。
 
 ## 3. 入力バリデーション
 

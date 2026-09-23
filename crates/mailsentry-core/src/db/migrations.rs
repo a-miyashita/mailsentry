@@ -27,6 +27,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "processed_ranges",
         sql: include_str!("migrations/0003_processed_ranges.sql"),
     },
+    Migration {
+        version: 4,
+        name: "category_presets",
+        sql: include_str!("migrations/0004_category_presets.sql"),
+    },
 ];
 
 /// 未適用のマイグレーションを順番に適用する。既に適用済みのものはスキップする。

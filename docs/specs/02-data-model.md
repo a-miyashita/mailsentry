@@ -66,12 +66,14 @@
   優先順位順の排他的振り分けを採用、確定済み) |
 | create_folder_if_missing | INTEGER (bool) | 対象フォルダが無い場合に自動作成するか |
 | enabled | INTEGER (bool) | |
+| preset_id | TEXT | 由来のプリセット ID (自作カテゴリは NULL)。[ADR-0005](../adrs/0005-category-presets.md) |
+| preset_instructions | TEXT | プリセットから最後に適用した指示文。`jev_instructions` と一致すれば未編集とみなす |
 | created_at / updated_at | TEXT | |
 
 カテゴリは固定セットではなく、ユーザーが CLI (`category add/edit/remove`) から
-自由に追加・編集・削除できる可変リストとする(確定要件)。`spam` はセットアップ
-時に既定カテゴリとして自動投入する想定 (target_folder はアカウントの
-`Junk`/`Spam` を初期値提案)。
+自由に追加・編集・削除できる可変リストとする(確定要件)。`spam` などの
+よくあるカテゴリは、検証済みの指示文つきのプリセットとして同梱し、
+`category preset add` で追加できる (ADR-0005)。
 
 ## 4. `settings` — グローバル設定 (Key-Value)
 
