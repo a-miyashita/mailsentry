@@ -24,9 +24,12 @@ mailsentry-cli schedule install [--yes] [--print-only]   # 既定で登録まで
 mailsentry-cli schedule status
 mailsentry-cli schedule uninstall
 
-mailsentry-cli run --once [--account <name>] [--dry-run]  # 手動で振り分けを1回実行
+mailsentry-cli run --once [--account <name>] [--dry-run] [--limit N]  # 手動で振り分けを1回実行
 mailsentry-cli log show [--account <name>] [--limit N]
 ```
+
+`mailsentry-sorter` にも同様に `--dry-run`/`--limit` オプションがある
+(`mailsentry-cli run` と処理本体を共有しているため)。
 
 ## 2. 初回起動時の挙動
 
@@ -45,6 +48,23 @@ mailsentry-cli log show [--account <name>] [--limit N]
 
 - 実際のフォルダ移動を行わず、Jev の分類結果とどのフォルダへ移動する予定かのみを
   標準出力に表示する。設定確認・デバッグ用途。
+
+## 4.1. `--limit N` の挙動
+
+未処理メールのうち UID が大きい方 (新しい方) から N 件だけを対象にする
+(大量の未処理メールがある場合に、まず新しいものから少しずつ確認/処理したい
+というニーズに対応する。2026-09-24 追加)。
+
+- **dry-run と併用した場合:** 状態は一切変更しない。呼ぶたびに「次に実際の
+  振り分けを行えば処理される新しい方 N 件」のプレビューを表示するだけなので、
+  同じ条件で繰り返し呼んでも同じ結果になる。
+- **実際の振り分けと併用した場合:** 処理した範囲を記憶し、同じ `--limit N` で
+  繰り返し実行すると徐々に古い方へ遡っていく (前回処理済みの分は再度 Jev に
+  問い合わせない)。すべて遡り切ると、通常の (`--limit` 無指定の) 昇順走査と
+  合流する。分類・移動でエラーが起きたメールがあれば、そこから次回再試行する
+  (それより新しい、既に処理済みのメールを再処理することはない)。
+- 実装の詳細・状態遷移は `mailsentry-core::pipeline` モジュールのコメントを
+  参照。
 
 ## 5. 出力形式
 

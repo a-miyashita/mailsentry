@@ -14,6 +14,13 @@ pub struct Account {
     pub source_folder: String,
     pub last_uid: i64,
     pub uid_validity: i64,
+    /// `--limit` 指定時のバックワード走査 (新しい方から N 件ずつ遡る) で、
+    /// 次回処理すべき範囲の上限。呼び出しのたびに縮んでいく。
+    pub scan_ceiling_uid: i64,
+    /// 現在進行中のバックワード走査を開始した時点での最上位 UID
+    /// (走査完了まで不変)。どちらも 0 は「バックワード走査は行っていない、
+    /// または前回で完了した」ことを意味する。詳細は `pipeline.rs` のコメント参照。
+    pub scan_window_top_uid: i64,
     pub enabled: bool,
 }
 

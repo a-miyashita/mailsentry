@@ -58,6 +58,12 @@ cargo run -p mailsentry-cli -- jev test
 cargo run -p mailsentry-cli -- run --once --dry-run
 cargo run -p mailsentry-sorter -- --dry-run   # スケジューラから起動されるのと同じバイナリ
 
+# 新しい方から N 件だけ処理する (未処理メールが大量にある場合など)。
+# --dry-run と組み合わせれば繰り返し呼んでも同じプレビューになるが、
+# 実際に振り分けると呼ぶたびに古い方へ遡っていく (二重処理はしない)。
+cargo run -p mailsentry-cli -- run --once --limit 20 --dry-run
+cargo run -p mailsentry-cli -- run --once --limit 20
+
 # スケジューラへの登録 (Linux: crontab / Windows: schtasks)
 cargo run -p mailsentry-cli -- schedule install --print-only   # 内容確認のみ
 cargo run -p mailsentry-cli -- schedule install                # 確認プロンプトの後、実際に登録

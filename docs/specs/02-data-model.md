@@ -27,6 +27,11 @@
 | source_folder | TEXT | 走査対象フォルダ (既定 `INBOX`) |
 | last_uid | INTEGER | 直近まで処理した IMAP UID (UIDVALIDITY も別途保持) |
 | uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は last_uid をリセット) |
+| scan_ceiling_uid | INTEGER | `--limit` によるバックワード走査 (docs/specs/05-config-tool-cli.md #4.1) で、
+  次回処理すべき範囲の上限。0 は走査を行っていない/前回で完了したことを意味する
+  (マイグレーション 0002、2026-09-24 追加) |
+| scan_window_top_uid | INTEGER | 上記バックワード走査を開始した時点での最上位 UID
+  (走査完了まで不変。走査完了時に `last_uid` をここまで一気に進める) |
 | enabled | INTEGER (bool) | 有効/無効フラグ |
 | created_at / updated_at | TEXT | |
 

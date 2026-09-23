@@ -198,6 +198,11 @@ struct RunArgs {
     account: Option<String>,
     #[arg(long)]
     dry_run: bool,
+    /// 未処理メールのうち新しい方 (UID の大きい方) から N 件だけを処理する。
+    /// dry-run 以外で指定した場合、繰り返し実行すると徐々に古い方へ遡っていく
+    /// (前回処理済みの分は再判定しない)。
+    #[arg(long)]
+    limit: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -531,6 +536,7 @@ fn handle_run(
         &sorted_categories,
         &classifier,
         args.dry_run,
+        args.limit,
     );
 
     println!(

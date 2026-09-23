@@ -60,6 +60,9 @@ pub fn set_enabled(conn: &Connection, name: &str, enabled: bool) -> Result<()> {
 
 /// 振り分け実行後に処理済み UID の水位を更新する
 /// (UIDVALIDITY が変化した場合は呼び出し側で `last_uid` を 0 にリセットして渡すこと)。
+/// これは「連続した昇順の走査で追いついた (または `--limit` によるバックワード
+/// 走査が完了した)」ことを意味するため、走査状態 (`scan_ceiling_uid` /
+/// `scan_window_top_uid`) も同時にクリアする (docs: `pipeline.rs` のコメント参照)。
 pub fn update_last_uid(
     conn: &Connection,
     account_id: i64,
@@ -68,9 +71,35 @@ pub fn update_last_uid(
 ) -> Result<()> {
     conn.execute(
         "UPDATE accounts
-         SET last_uid = ?1, uid_validity = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         SET last_uid = ?1, uid_validity = ?2, scan_ceiling_uid = 0, scan_window_top_uid = 0,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?3",
         params![last_uid, uid_validity, account_id],
+    )?;
+    Ok(())
+}
+
+/// `--limit` によるバックワード走査がまだ完了していない場合に、その進捗
+/// (次回処理すべき範囲の上限 `scan_ceiling_uid`、および走査開始時点での
+/// 最上位 UID `scan_window_top_uid`) を更新する (`last_uid` はまだ動かさない)。
+pub fn update_scan_ceiling(
+    conn: &Connection,
+    account_id: i64,
+    scan_ceiling_uid: i64,
+    scan_window_top_uid: i64,
+    uid_validity: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts
+         SET scan_ceiling_uid = ?1, scan_window_top_uid = ?2, uid_validity = ?3,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?4",
+        params![
+            scan_ceiling_uid,
+            scan_window_top_uid,
+            uid_validity,
+            account_id
+        ],
     )?;
     Ok(())
 }
@@ -80,7 +109,8 @@ pub fn delete_by_name(conn: &Connection, name: &str) -> Result<usize> {
 }
 
 const SELECT_COLUMNS: &str = "SELECT id, name, imap_host, imap_port, imap_use_tls, username, \
-     secret_ref, source_folder, last_uid, uid_validity, enabled";
+     secret_ref, source_folder, last_uid, uid_validity, scan_ceiling_uid, scan_window_top_uid, \
+     enabled";
 
 fn row_to_account(row: &Row) -> rusqlite::Result<Account> {
     Ok(Account {
@@ -94,7 +124,9 @@ fn row_to_account(row: &Row) -> rusqlite::Result<Account> {
         source_folder: row.get(7)?,
         last_uid: row.get(8)?,
         uid_validity: row.get(9)?,
-        enabled: row.get(10)?,
+        scan_ceiling_uid: row.get(10)?,
+        scan_window_top_uid: row.get(11)?,
+        enabled: row.get(12)?,
     })
 }
 
@@ -166,6 +198,39 @@ mod tests {
         let account = find_by_name(&conn, "personal").unwrap().unwrap();
         assert_eq!(account.last_uid, 42);
         assert_eq!(account.uid_validity, 7);
+    }
+
+    #[test]
+    fn update_last_uid_clears_scan_ceiling() {
+        let conn = db::open_in_memory().unwrap();
+        let id = insert(&conn, &sample()).unwrap();
+
+        update_scan_ceiling(&conn, id, 100, 150, 7).unwrap();
+        let account = find_by_name(&conn, "personal").unwrap().unwrap();
+        assert_eq!(account.scan_ceiling_uid, 100);
+        assert_eq!(account.scan_window_top_uid, 150);
+
+        // last_uid の更新 (=昇順走査で追いついた、またはバックワード走査完了) は
+        // 走査状態を両方ともクリアする。
+        update_last_uid(&conn, id, 200, 7).unwrap();
+        let account = find_by_name(&conn, "personal").unwrap().unwrap();
+        assert_eq!(account.last_uid, 200);
+        assert_eq!(account.scan_ceiling_uid, 0);
+        assert_eq!(account.scan_window_top_uid, 0);
+    }
+
+    #[test]
+    fn update_scan_ceiling_does_not_touch_last_uid() {
+        let conn = db::open_in_memory().unwrap();
+        let id = insert(&conn, &sample()).unwrap();
+        update_last_uid(&conn, id, 10, 7).unwrap();
+
+        update_scan_ceiling(&conn, id, 500, 900, 7).unwrap();
+
+        let account = find_by_name(&conn, "personal").unwrap().unwrap();
+        assert_eq!(account.last_uid, 10);
+        assert_eq!(account.scan_ceiling_uid, 500);
+        assert_eq!(account.scan_window_top_uid, 900);
     }
 
     #[test]

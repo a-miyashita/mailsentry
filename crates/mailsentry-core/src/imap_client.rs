@@ -274,10 +274,39 @@ pub(crate) mod test_support {
         Ok(ImapConnection { session })
     }
 
+    /// fake サーバーが `UID FETCH` に応答するメッセージ1件分。
+    #[derive(Clone)]
+    pub(crate) struct FakeMessage {
+        pub uid: u32,
+        pub subject: &'static str,
+        pub from_name: &'static str,
+        pub from_mailbox: &'static str,
+        pub from_host: &'static str,
+        pub header: &'static str,
+        pub body: &'static str,
+    }
+
+    impl Default for FakeMessage {
+        fn default() -> Self {
+            Self {
+                uid: 2,
+                subject: "hello",
+                from_name: "Alice",
+                from_mailbox: "alice",
+                from_host: "example.com",
+                header: "From: Alice <alice@example.com>\r\nSubject: hello\r\n",
+                body: "This is the body.",
+            }
+        }
+    }
+
     /// 最小限の IMAP4rev1 応答を返す fake サーバー。
     /// LOGIN / SELECT / LIST / UID FETCH / UID COPY / UID STORE / EXPUNGE /
-    /// LOGOUT に対して、テストが必要とする範囲だけ応答する。
-    pub(crate) fn spawn_fake_server() -> std::net::SocketAddr {
+    /// LOGOUT に対して、テストが必要とする範囲だけ応答する。`UID FETCH` は
+    /// 要求された範囲に関わらず `messages` を全件返す (呼び出し側の
+    /// `fetch_since_uid` が自前で範囲外の UID を捨てるため、テストでは
+    /// これで十分)。
+    pub(crate) fn spawn_fake_server(messages: Vec<FakeMessage>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -326,21 +355,27 @@ pub(crate) mod test_support {
                     }
                     write_line(&mut writer, &format!("{tag} OK LIST completed"));
                 } else if upper.starts_with("UID FETCH") {
-                    let body = "From: Alice <alice@example.com>\r\nSubject: hello\r\n";
-                    let text = "This is the body.";
-                    write_line(
-                        &mut writer,
-                        &format!(
-                            "* 1 FETCH (UID 2 ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \
-                             \"hello\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL \
-                             NIL NIL NIL NIL) BODY[HEADER] {{{}}}",
-                            body.len()
-                        ),
-                    );
-                    write_raw(&mut writer, body);
-                    write_line(&mut writer, &format!(" BODY[TEXT] {{{}}}", text.len()));
-                    write_raw(&mut writer, text);
-                    write_line(&mut writer, ")");
+                    for (idx, msg) in messages.iter().enumerate() {
+                        write_line(
+                            &mut writer,
+                            &format!(
+                                "* {seq} FETCH (UID {uid} ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \
+                                 \"{subject}\" ((\"{from_name}\" NIL \"{from_mailbox}\" \"{from_host}\")) \
+                                 NIL NIL NIL NIL NIL NIL NIL) BODY[HEADER] {{{header_len}}}",
+                                seq = idx + 1,
+                                uid = msg.uid,
+                                subject = msg.subject,
+                                from_name = msg.from_name,
+                                from_mailbox = msg.from_mailbox,
+                                from_host = msg.from_host,
+                                header_len = msg.header.len(),
+                            ),
+                        );
+                        write_raw(&mut writer, msg.header);
+                        write_line(&mut writer, &format!(" BODY[TEXT] {{{}}}", msg.body.len()));
+                        write_raw(&mut writer, msg.body);
+                        write_line(&mut writer, ")");
+                    }
                     write_line(&mut writer, &format!("{tag} OK UID FETCH completed"));
                 } else if upper.starts_with("CREATE") {
                     write_line(&mut writer, &format!("{tag} OK CREATE completed"));
@@ -388,7 +423,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_support::{connect_plain, spawn_fake_server};
+    use test_support::{connect_plain, spawn_fake_server, FakeMessage};
 
     fn connect(addr: std::net::SocketAddr) -> Result<ImapConnection<TcpStream>> {
         connect_plain(addr, "user@example.com", "hunter2")
@@ -396,7 +431,7 @@ mod tests {
 
     #[test]
     fn login_select_list_and_logout_against_fake_server() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
 
         let folders = conn.list_folders().unwrap();
@@ -412,7 +447,7 @@ mod tests {
 
     #[test]
     fn fetch_since_uid_parses_envelope_and_body() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
@@ -428,7 +463,7 @@ mod tests {
 
     #[test]
     fn folder_exists_true_for_known_folder_false_for_unknown() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
 
         assert!(conn.folder_exists("INBOX").unwrap());
@@ -437,7 +472,7 @@ mod tests {
 
     #[test]
     fn move_message_to_existing_folder_succeeds() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
@@ -446,7 +481,7 @@ mod tests {
 
     #[test]
     fn move_message_creates_missing_folder_when_allowed() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
@@ -455,7 +490,7 @@ mod tests {
 
     #[test]
     fn move_message_fails_when_folder_missing_and_not_allowed() {
-        let addr = spawn_fake_server();
+        let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
