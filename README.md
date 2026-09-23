@@ -49,11 +49,18 @@ cargo run -p mailsentry-cli -- jev test
 # 振り分けを手動で1回実行 (--dry-run で移動せず確認のみ)
 cargo run -p mailsentry-cli -- run --once --dry-run
 cargo run -p mailsentry-sorter -- --dry-run   # スケジューラから起動されるのと同じバイナリ
+
+# スケジューラへの登録 (Linux: crontab / Windows: schtasks)
+cargo run -p mailsentry-cli -- schedule install --print-only   # 内容確認のみ
+cargo run -p mailsentry-cli -- schedule install                # 確認プロンプトの後、実際に登録
+cargo run -p mailsentry-cli -- schedule status
+cargo run -p mailsentry-cli -- schedule uninstall
 ```
 
-`schedule *` (Windows タスクスケジューラ / Linux cron への登録) のみ
-未実装 (実装プラン Phase 6)。実アカウントに対する IMAP 疎通確認の手順は
+MVP のコマンド一式は実装済み。実アカウントに対する IMAP 疎通確認の手順は
 [docs/specs/06-imap-manual-verification.md](docs/specs/06-imap-manual-verification.md)
 を参照。Jev の実際の API スキーマは未検証のため、実運用前に
 [docs/specs/03-classification-jev.md](docs/specs/03-classification-jev.md)
-の注意書きに従って公式ドキュメントと突合すること。
+の注意書きに従って公式ドキュメントと突合すること。`schedule install` の
+実際の登録 (crontab への書き込み・Windows での動作) は開発環境では
+未検証のため、利用前に一度お手元の環境で動作確認すること。

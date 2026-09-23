@@ -1,9 +1,8 @@
 //! MailSentry 設定プログラム (CUI)。
 //!
 //! コマンド体系は docs/specs/05-config-tool-cli.md に準拠する。
-//! `account test` (Phase 2) / `jev test` (Phase 3) / `run` (Phase 4、
-//! `mailsentry-sorter` と共通の `mailsentry_core::pipeline` を使用) は
-//! 実装済み。スケジューラ登録 (`schedule *`) は Phase 6 で実装予定。
+
+mod scheduler;
 
 use std::path::PathBuf;
 
@@ -49,7 +48,7 @@ enum Command {
         #[command(subcommand)]
         action: JevAction,
     },
-    /// スケジューラ (タスクスケジューラ/cron) への登録 (Phase 6 で実装予定)
+    /// スケジューラ (タスクスケジューラ/cron) への登録
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
@@ -77,7 +76,7 @@ enum AccountAction {
     List,
     /// アカウントを削除する
     Remove { name: String },
-    /// IMAP 接続確認 (Phase 2 で実装予定)
+    /// IMAP 接続確認
     Test { name: String },
 }
 
@@ -167,9 +166,28 @@ struct SetKeyArgs {
 
 #[derive(Subcommand, Debug)]
 enum ScheduleAction {
-    Install,
+    /// スケジューラ (schtasks/crontab) へ登録する (既定で登録まで実行、確認あり)
+    Install(ScheduleInstallArgs),
+    /// 登録状況を表示する
     Status,
+    /// 登録を解除する
     Uninstall,
+}
+
+#[derive(Args, Debug)]
+struct ScheduleInstallArgs {
+    /// 確認プロンプトをスキップして登録する
+    #[arg(long)]
+    yes: bool,
+    /// 登録内容を表示するだけで、実際には登録しない
+    #[arg(long)]
+    print_only: bool,
+    /// 実行間隔 (分)。省略時は既定値 (15分) を使用
+    #[arg(long)]
+    interval_minutes: Option<u32>,
+    /// mailsentry-sorter 実行ファイルのパス (省略時は自身と同じディレクトリから自動検出)
+    #[arg(long)]
+    sorter_path: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -205,7 +223,7 @@ fn main() -> Result<()> {
         Command::Account { action } => handle_account(&conn, &secret_box, action)?,
         Command::Category { action } => handle_category(&conn, action)?,
         Command::Jev { action } => handle_jev(&conn, &secret_box, action)?,
-        Command::Schedule { action } => handle_schedule(action),
+        Command::Schedule { action } => handle_schedule(&paths, &conn, action)?,
         Command::Run(args) => handle_run(&paths, &conn, &secret_box, args)?,
         Command::Log { action } => match action {
             LogAction::Show(args) => handle_log(&conn, args)?,
@@ -400,9 +418,66 @@ fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> R
     Ok(())
 }
 
-fn handle_schedule(action: ScheduleAction) {
-    let _ = action;
-    println!("スケジューラ連携は Phase 6 で実装予定です (未実装)");
+fn handle_schedule(
+    paths: &MailSentryPaths,
+    conn: &Connection,
+    action: ScheduleAction,
+) -> Result<()> {
+    match action {
+        ScheduleAction::Install(args) => {
+            let sorter_path = match args.sorter_path {
+                Some(p) => p,
+                None => scheduler::default_sorter_path()?,
+            };
+            let interval_minutes = match args.interval_minutes {
+                Some(v) => v,
+                None => settings::get(conn, "poll_interval_minutes")?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(scheduler::default_interval_minutes),
+            };
+            let log_path = paths.logs_dir().join("cron.log");
+
+            // まず常に内容を表示する (実際の登録は行わない)。
+            let preview = scheduler::install(
+                &sorter_path,
+                paths.root(),
+                &log_path,
+                interval_minutes,
+                false,
+            )?;
+            println!("以下の内容で登録します:\n  {}", preview.description);
+
+            if args.print_only {
+                println!("(--print-only が指定されているため、実際の登録は行いません)");
+                return Ok(());
+            }
+            if !args.yes && !scheduler::confirm("登録してよろしいですか?")? {
+                println!("登録を中止しました。");
+                return Ok(());
+            }
+
+            scheduler::install(
+                &sorter_path,
+                paths.root(),
+                &log_path,
+                interval_minutes,
+                true,
+            )?;
+            println!("登録しました。");
+        }
+        ScheduleAction::Status => match scheduler::status()? {
+            Some(content) => println!("登録済みです:\n{content}"),
+            None => println!("登録されていません。"),
+        },
+        ScheduleAction::Uninstall => {
+            if scheduler::uninstall()? {
+                println!("登録を解除しました。");
+            } else {
+                println!("登録されていませんでした。");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn handle_run(

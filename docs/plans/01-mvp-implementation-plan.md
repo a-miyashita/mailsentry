@@ -96,11 +96,27 @@ mailsentry-core のテストは計 56 件。ロック・振り分け・エラー
 - [x] `run --once` (手動実行、`mailsentry-sorter` と共通の `pipeline` を使用) 実装
 - [x] `account test` (Phase 2)・`jev test` (Phase 3) の配線も完了
 
-## Phase 6: スケジューラ連携
+## Phase 6: スケジューラ連携 — 完了 (2026-09-23)
 
-- [ ] Windows: `schtasks` 登録コマンドの生成/実行 (`schedule install`)
-- [ ] Linux: crontab エントリの生成/追加 (`schedule install`)
-- [ ] `schedule status` / `schedule uninstall` 実装
+- [x] Windows: `schtasks` 登録コマンドの生成/実行 (`schedule install`)
+- [x] Linux: crontab エントリの生成/追加 (`schedule install`)
+- [x] `schedule status` / `schedule uninstall` 実装
+
+`mailsentry-cli` 内に `scheduler` モジュールを実装。コマンド文字列/引数の
+組み立て (`build_cron_line`/`merge_crontab`/`remove_from_crontab`/
+`build_schtasks_*_args`) はプラットフォームに依らず常にコンパイル・
+テストされる (8テスト)。実際に `crontab`/`schtasks` を呼び出す部分は
+実行時に OS 判定して切り替える。`schedule install` は既定で確認プロンプトを
+挟み (`--yes` でスキップ、`--print-only` で登録せず表示のみ)、
+`mailsentry-sorter` のパスは自身の実行ファイルと同じディレクトリから
+自動検出する (`--sorter-path` で上書き可)。
+
+**検証状況:** `--print-only`・`status`・空の状態への `uninstall`
+(書き込みを伴わない安全な no-op) は実機 (Linux) で動作確認済み。
+実際に `crontab` へ書き込む `schedule install` (`--yes`/確認応答あり) の
+実行、および Windows での `schtasks` 経路は、この開発環境のシステム状態を
+不用意に変更しないため未実施。ユーザー環境での実行時に確認すること
+(Phase 7 の実機確認と合わせて実施を推奨)。
 
 ## Phase 7: 結合テスト・パッケージング
 
