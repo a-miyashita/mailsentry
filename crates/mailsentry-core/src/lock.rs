@@ -2,7 +2,7 @@
 //!
 //! `mailsentry-sorter` (スケジューラからの定期実行) と `mailsentry-cli run`
 //! (手動実行) の両方が同じロックを取得することで、二重実行によるメール状態の
-//! 競合 (同じメールを2回移動しようとする、`last_uid` の不整合等) を防ぐ。
+//! 競合 (同じメールを2回移動しようとする、処理済み区間の不整合等) を防ぐ。
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

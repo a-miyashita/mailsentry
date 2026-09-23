@@ -34,7 +34,7 @@ migrations/paths/secret 各モジュール) が通過、`cargo fmt`/`cargo clipp
 
 - [x] TLS 接続 (`rustls` + `rustls-native-certs`)、ログイン、フォルダ一覧取得
   (`mailsentry-core::imap_client`)
-- [x] 未処理メール取得 (`fetch_since_uid`、UID ベース。`BODY.PEEK` を使い
+- [x] 未処理メール取得 (当初は `fetch_since_uid`、現在は UID 一覧 `list_uids_since` + 本文 `fetch_messages` の2段階。UID ベース。`BODY.PEEK` を使い
   `\Seen` を変化させない)。UIDVALIDITY 自体は `select()` の戻り値
   (`MailboxInfo::uid_validity`) で取得できるようにしたが、変化時に
   `last_uid` をリセットする判断ロジックは Phase 4 (sorter 側のポリシー) で実装
@@ -87,7 +87,7 @@ fake HTTP サーバーによる結合テストを7件追加 (成功レスポン�
 - [x] `classification_log` への記録
 - [x] `--dry-run` オプション (DB 書き込み・実際の移動を行わず結果のみ表示)
 
-UID 進捗 (`accounts.last_uid`) は「連続して成功 (moved/skipped) した」
+UID 進捗は当初 `accounts.last_uid` (単一の水位線) で「連続して成功 (moved/skipped) した」
 末尾まで進め、分類/移動エラー発生時点でそのアカウントの処理を打ち切って
 次回再試行できるようにする方針とした (詳細は `pipeline.rs` 冒頭のコメント
 参照)。fake IMAP サーバー + `MockClassifier` による結合テストを5件追加

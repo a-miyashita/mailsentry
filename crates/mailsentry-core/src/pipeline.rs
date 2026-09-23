@@ -5,30 +5,38 @@
 //! `mailsentry-sorter` (スケジューラからの定期実行) と `mailsentry-cli run`
 //! (手動実行) の両方から共通で呼び出される。
 //!
-//! **UID 進捗の扱い (`--limit` 未指定時):** メールは UID 昇順に処理し、
-//! `accounts.last_uid` は「連続して成功 (moved/skipped) した」末尾の UID
-//! まで進める。分類/移動でエラーが起きた時点でそのアカウントの処理を
-//! 打ち切ることで、エラーになったメールを失わず次回実行時に再試行できる
-//! ようにしている。
+//! # 処理対象の決め方
 //!
-//! **`--limit N` 指定時の挙動:** 未処理メールのうち UID が大きい方 (新しい方)
-//! から N 件だけを処理する。dry-run では単に「次に処理される N 件」を表示する
-//! だけで状態は変えないが、実際の振り分けでは繰り返し実行すると徐々に
-//! 古い方へ遡っていくよう、2つの値を `accounts` に永続化する。
+//! アカウントごとに「処理済み UID の区間集合」([`crate::processed`]) を持ち、
+//! 1回の実行は次の手順で進む。
 //!
-//! - `scan_window_top_uid`: 今回のバックワード走査を開始した時点での
-//!   最上位 UID。走査が完了するまで不変。
-//! - `scan_ceiling_uid`: 次に処理すべき範囲の上限 (呼び出しのたびに縮む)。
+//! 1. サーバーから UID の一覧だけを取得する (本文は取らない)。
+//! 2. 処理済み区間に含まれない UID を「候補」とする。
+//! 3. `--limit` なしなら候補を昇順に全件、`--limit N` ありなら候補のうち
+//!    **UID の大きい方 (新しい方) から N 件** を、その順 (降順) で処理対象に選ぶ。
+//! 4. 選んだ分の本文だけを取得し、分類・振り分け・ログ記録を順に行う。
+//!    エラーが起きたらそのアカウントの処理はそこで打ち切る (エラーになった
+//!    メールは未処理のまま残り、次回の候補に入る)。
+//! 5. 完了した分を処理済み区間に加える (dry-run では何も保存しない)。
 //!
-//! 境界 (`scan_ceiling_uid`) より上は既に処理済みなので、次回はその境界以下
-//! から改めて新しい方 N 件を選ぶ。境界が `last_uid` まで下がりきったら
-//! (=残っていた候補を全て処理し終えたら)、`last_uid` を `scan_window_top_uid`
-//! (今回の走査を開始した時点での最上位 UID。**境界の値ではない**、そこまで
-//! しか進めないと途中で処理済みになった新しいメールを未処理扱いに戻して
-//! しまう) まで一気に進め、両方の値をクリアする (通常の昇順走査と合流する)。
-//! UIDVALIDITY が変化した場合は、両方とも無効化して新しい UID 体系で
-//! 最初から数え直す。
+//! 処理済みかどうかは UID の集合だけで決まるので、`--limit` の有無・大きさを
+//! 実行ごとに変えても、途中で新着が届いても、もれなく・だぶりなく処理される。
+//! 例えば最新 UID が 500 のとき `--limit 100` で 401〜500 を処理し、150 通届いて
+//! 最新が 650 になったら、次は 551〜650、その次は 501〜550 と 351〜400、と進む。
+//!
+//! # 区間の記録の仕方
+//!
+//! 完了した UID そのものに加え、その間にある「今は存在しない UID」の隙間も
+//! 1つの区間としてまとめて記録する。UID は同一 UIDVALIDITY の間は再利用されず、
+//! 新着は常に既存の最大 UID より大きくなるので、存在しない UID が後から現れる
+//! ことはなく、こうしても取りこぼしは起きない (区間が細切れにならない)。
+//! 具体的には、完了した部分が候補の「新しい側から連続した部分」(`--limit`) なら
+//! `[その最小 UID, 今回見えた最大 UID]`、「古い側から連続した部分」(昇順) なら
+//! `[floor + 1, その最大 UID]` を記録する (`floor` は 1 から途切れなく処理済みの
+//! 末尾)。候補を全部処理し終えた場合は、端を `floor + 1` / 最大 UID まで
+//! 広げる。UIDVALIDITY が変化した場合は、以前の区間を捨てて最初からやり直す。
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use rusqlite::Connection;
@@ -39,6 +47,7 @@ use crate::jev_client::{
     ClassificationAnswer, ClassificationQuestion, EmailClassifier, EmailState,
 };
 use crate::models::{Account, Category, NewLogEntry};
+use crate::processed::{self, ProcessedRanges};
 use crate::secret::SecretBox;
 use crate::sorting::{self, ResolvedCategory};
 use crate::{accounts, log as mail_log};
@@ -89,7 +98,6 @@ pub fn build_questions(categories: &[Category]) -> Vec<ClassificationQuestion> {
 
 /// 複数アカウントを順に処理する。1アカウントでの失敗は他アカウントの処理を
 /// 妨げない (エラーはログ出力のうえ summary に集計される)。
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     conn: &Connection,
     secret_box: &SecretBox,
@@ -148,10 +156,10 @@ fn process_account(
     Ok(summary)
 }
 
-/// フォルダ選択済みの IMAP セッションに対して、未処理メールの取得〜分類〜
-/// 振り分け〜ログ記録までを行う。ストリーム型 `T` を汎用化してあるのは、
-/// テストで TLS を介さない fake サーバー接続を使えるようにするため
-/// (`crate::imap_client::test_support` 参照)。
+/// フォルダ選択済みの IMAP セッションに対して、未処理メールの選択〜分類〜
+/// 振り分け〜ログ記録〜処理済み区間の更新までを行う。ストリーム型 `T` を
+/// 汎用化してあるのは、テストで TLS を介さない fake サーバー接続を使えるように
+/// するため (`crate::imap_client::test_support` 参照)。
 pub(crate) fn process_selected_account<T: Read + Write>(
     conn: &Connection,
     imap_conn: &mut ImapConnection<T>,
@@ -161,66 +169,70 @@ pub(crate) fn process_selected_account<T: Read + Write>(
 ) -> Result<PipelineSummary> {
     let uid_validity_changed =
         account.uid_validity != 0 && account.uid_validity != mailbox.uid_validity as i64;
-    if uid_validity_changed {
+    let mut ranges = if uid_validity_changed {
         eprintln!(
             "アカウント '{}': UIDVALIDITY が変化しました ({} -> {})。最初から再走査します。",
             account.name, account.uid_validity, mailbox.uid_validity
         );
-    }
-    let since_uid = if uid_validity_changed {
-        0
+        ProcessedRanges::default()
     } else {
-        account.last_uid.max(0) as u32
+        processed::load(conn, account.id)?
+    };
+    let floor = ranges.floor();
+
+    // 1〜2. UID の一覧だけ取得し、処理済み区間に含まれないものを候補にする (昇順)。
+    let all_uids = imap_conn.list_uids_since(floor)?;
+    let max_uid = all_uids.last().copied();
+    let candidates: Vec<u32> = all_uids
+        .into_iter()
+        .filter(|&uid| !ranges.contains(uid))
+        .collect();
+
+    // 3. 処理対象と処理順を決める。
+    let selected: Vec<u32> = match ctx.limit {
+        Some(limit) => {
+            println!(
+                "アカウント '{}': 未処理 {} 件中、新しい方から {} 件を処理します。",
+                account.name,
+                candidates.len(),
+                limit.min(candidates.len())
+            );
+            candidates.iter().rev().take(limit).copied().collect()
+        }
+        None => {
+            println!(
+                "アカウント '{}': {} 件の未処理メールを処理します。",
+                account.name,
+                candidates.len()
+            );
+            candidates.clone()
+        }
     };
 
-    let mut messages = imap_conn.fetch_since_uid(since_uid)?;
-    messages.sort_by_key(|m| m.uid);
-
-    match ctx.limit {
-        Some(limit) => process_limited_batch(
-            conn,
-            imap_conn,
-            mailbox,
-            account,
-            ctx,
-            &messages,
-            since_uid,
-            uid_validity_changed,
-            limit,
-        ),
-        None => process_all_ascending(conn, imap_conn, mailbox, account, ctx, &messages, since_uid),
-    }
-}
-
-/// `--limit` 未指定時の既定動作: 未処理メール全件を UID 昇順に処理し、
-/// `last_uid` を連続成功分まで進める。
-fn process_all_ascending<T: Read + Write>(
-    conn: &Connection,
-    imap_conn: &mut ImapConnection<T>,
-    mailbox: MailboxInfo,
-    account: &Account,
-    ctx: &ClassificationContext<'_>,
-    messages: &[FetchedMessage],
-    since_uid: u32,
-) -> Result<PipelineSummary> {
-    println!(
-        "アカウント '{}': {} 件の未処理メールを処理します。",
-        account.name,
-        messages.len()
-    );
+    // 4. 選んだ分だけ本文を取得して、順に処理する。
+    let mut fetched: HashMap<u32, FetchedMessage> = imap_conn
+        .fetch_messages(&selected)?
+        .into_iter()
+        .map(|m| (m.uid, m))
+        .collect();
 
     let mut summary = PipelineSummary::default();
-    let mut high_water_uid = since_uid;
-
-    for message in messages {
-        match handle_message(conn, imap_conn, account, ctx, message)? {
+    // 処理順の先頭から連続して完了した件数。
+    let mut completed = 0usize;
+    for uid in &selected {
+        // 一覧取得から本文取得までの間に消えたメールは、もう処理する対象がない。
+        let Some(message) = fetched.remove(uid) else {
+            completed += 1;
+            continue;
+        };
+        match handle_message(conn, imap_conn, account, ctx, &message)? {
             MessageOutcome::Moved => {
                 summary.moved += 1;
-                high_water_uid = message.uid;
+                completed += 1;
             }
             MessageOutcome::Skipped => {
                 summary.skipped += 1;
-                high_water_uid = message.uid;
+                completed += 1;
             }
             MessageOutcome::Error => {
                 summary.errors += 1;
@@ -229,128 +241,52 @@ fn process_all_ascending<T: Read + Write>(
         }
     }
 
+    // 5. 完了した分を処理済み区間に加えて保存する (dry-run では何も変えない)。
     if !ctx.dry_run {
-        accounts::update_last_uid(
-            conn,
-            account.id,
-            high_water_uid as i64,
-            mailbox.uid_validity as i64,
-        )?;
+        let newest_first = ctx.limit.is_some();
+        if let Some((lo, hi)) = completed_span(newest_first, &candidates, completed, floor, max_uid)
+        {
+            ranges.insert(lo, hi);
+        }
+        processed::save(conn, account.id, &ranges)?;
+        if account.uid_validity != mailbox.uid_validity as i64 {
+            accounts::update_uid_validity(conn, account.id, mailbox.uid_validity as i64)?;
+        }
     }
 
     Ok(summary)
 }
 
-/// `--limit N` 指定時の動作: 未処理メールのうち新しい方 (UID 降順) から N 件を
-/// 処理する。モジュール冒頭のドキュメント参照。
-#[allow(clippy::too_many_arguments)]
-fn process_limited_batch<T: Read + Write>(
-    conn: &Connection,
-    imap_conn: &mut ImapConnection<T>,
-    mailbox: MailboxInfo,
-    account: &Account,
-    ctx: &ClassificationContext<'_>,
-    messages: &[FetchedMessage],
-    since_uid: u32,
-    uid_validity_changed: bool,
-    limit: usize,
-) -> Result<PipelineSummary> {
-    // 進行中のバックワード走査があるか判定する。UIDVALIDITY が変わった場合や、
-    // 走査開始時の最上位 UID が既に last_uid 以下になっている場合は無効
-    // (=まだ何も遡っていない、または前回の走査が完了済み) として扱う。
-    let in_progress = !uid_validity_changed && account.scan_window_top_uid > since_uid as i64;
-
-    // window_top: 今回の走査全体を通じて固定される最上位 UID。
-    // ceiling: 次に処理すべき範囲の上限 (今回の呼び出しで使う値)。
-    // 走査が新規なら、現在フェッチできた中の最大 UID を window_top として
-    // 採用する (=これが「今回の走査で対象にする範囲」の上端になる)。
-    let window_top = if in_progress {
-        Some(account.scan_window_top_uid as u32)
-    } else {
-        messages.iter().map(|m| m.uid).max()
-    };
-    let ceiling = if in_progress {
-        Some(account.scan_ceiling_uid as u32)
-    } else {
-        window_top
-    };
-
-    let mut candidates: Vec<&FetchedMessage> = messages
-        .iter()
-        .filter(|m| ceiling.is_none_or(|c| m.uid <= c))
-        .collect();
-    candidates.sort_by_key(|m| std::cmp::Reverse(m.uid));
-    let total_candidates = candidates.len();
-
-    let batch: Vec<&FetchedMessage> = candidates.into_iter().take(limit).collect();
-
-    println!(
-        "アカウント '{}': 未処理 {} 件中、新しい方から {} 件を処理します。",
-        account.name,
-        total_candidates,
-        batch.len()
-    );
-
-    let mut summary = PipelineSummary::default();
-    let mut stop_uid: Option<u32> = None;
-
-    for message in &batch {
-        match handle_message(conn, imap_conn, account, ctx, message)? {
-            MessageOutcome::Moved => summary.moved += 1,
-            MessageOutcome::Skipped => summary.skipped += 1,
-            MessageOutcome::Error => {
-                summary.errors += 1;
-                stop_uid = Some(message.uid);
-                break;
-            }
-        }
+/// 候補 (昇順) のうち、処理順の先頭から `completed` 件が完了したときに、
+/// 処理済み区間に加えるべき `[lo, hi]` を返す (完了なしなら `None`)。
+///
+/// - `newest_first` (`--limit`): 完了したのは候補の新しい側から連続した部分。
+///   それより新しい候補は無いので `[その最小 UID, 最大 UID]`。全候補が完了した
+///   なら、下端は `floor + 1` まで広げる。
+/// - 昇順: 完了したのは候補の古い側から連続した部分。それより古い候補は無い
+///   ので `[floor + 1, その最大 UID]`。全候補が完了したなら上端は最大 UID まで
+///   広げる。
+fn completed_span(
+    newest_first: bool,
+    candidates: &[u32],
+    completed: usize,
+    floor: u32,
+    max_uid: Option<u32>,
+) -> Option<(u32, u32)> {
+    if completed == 0 || candidates.is_empty() {
+        return None;
     }
+    let max_uid = max_uid?;
+    let all_done = completed >= candidates.len();
+    let floor_next = floor.saturating_add(1);
 
-    if !ctx.dry_run {
-        // window_top が None になるのは、フェッチした未処理メールが1通も
-        // 無かった場合のみ (この場合 candidates/batch も空)。
-        let window_top_uid = window_top.map(i64::from).unwrap_or(since_uid as i64);
-
-        match stop_uid {
-            // エラーになった UID から次回再試行できるよう、そこを境界にする
-            // (window_top は今回の走査の開始点として固定のまま持ち越す)。
-            Some(uid) => {
-                accounts::update_scan_ceiling(
-                    conn,
-                    account.id,
-                    uid as i64,
-                    window_top_uid,
-                    mailbox.uid_validity as i64,
-                )?;
-            }
-            // 境界以下の候補を全て処理し終えた: 遡り切ったので、走査を開始した
-            // 時点の最上位 UID まで一気に last_uid を進める (境界の値ではない
-            // ことに注意。境界までしか進めないと、途中で処理済みになった
-            // より新しいメールを未処理扱いに戻してしまう)。
-            None if batch.len() == total_candidates => {
-                accounts::update_last_uid(
-                    conn,
-                    account.id,
-                    window_top_uid,
-                    mailbox.uid_validity as i64,
-                )?;
-            }
-            // まだ境界より下に未処理の候補が残っている: 境界だけ進める
-            // (batch は降順なので最後の要素が最小 UID)。
-            None => {
-                let new_ceiling = batch.last().map_or(since_uid, |m| m.uid).saturating_sub(1);
-                accounts::update_scan_ceiling(
-                    conn,
-                    account.id,
-                    new_ceiling as i64,
-                    window_top_uid,
-                    mailbox.uid_validity as i64,
-                )?;
-            }
-        }
+    if newest_first {
+        let lowest_done = candidates[candidates.len() - completed];
+        Some((if all_done { floor_next } else { lowest_done }, max_uid))
+    } else {
+        let highest_done = candidates[completed - 1];
+        Some((floor_next, if all_done { max_uid } else { highest_done }))
     }
-
-    Ok(summary)
 }
 
 enum MessageOutcome {
@@ -512,7 +448,7 @@ mod tests {
         }
     }
 
-    fn seed_account(conn: &Connection, last_uid: i64) -> Account {
+    fn seed_account(conn: &Connection) -> Account {
         accounts::insert(
             conn,
             &NewAccount {
@@ -526,15 +462,19 @@ mod tests {
             },
         )
         .unwrap();
-        if last_uid != 0 {
-            let id = accounts::find_by_name(conn, "test").unwrap().unwrap().id;
-            accounts::update_last_uid(conn, id, last_uid, 0).unwrap();
-        }
-        accounts::find_by_name(conn, "test").unwrap().unwrap()
+        reload(conn)
     }
 
     fn reload(conn: &Connection) -> Account {
         accounts::find_by_name(conn, "test").unwrap().unwrap()
+    }
+
+    /// 現在の処理済み区間。
+    fn ranges(conn: &Connection) -> Vec<(u32, u32)> {
+        processed::load(conn, reload(conn).id)
+            .unwrap()
+            .as_slice()
+            .to_vec()
     }
 
     fn spam_category(threshold: f64) -> Category {
@@ -551,23 +491,14 @@ mod tests {
         }
     }
 
-    fn ctx<'a>(
-        categories: &'a [Category],
-        questions: &'a [ClassificationQuestion],
-        classifier: &'a dyn EmailClassifier,
-        dry_run: bool,
-        limit: Option<usize>,
-    ) -> ClassificationContext<'a> {
-        ClassificationContext {
-            categories,
-            questions,
-            classifier,
-            dry_run,
-            limit,
-        }
+    /// 常に指定した確率で "spam" と判定する分類器。
+    fn spam(probability: f64) -> MockClassifier {
+        MockClassifier::new(vec![ClassificationAnswer {
+            category_name: "spam".to_string(),
+            probability,
+        }])
     }
 
-    /// 同じ内容のダミーメッセージを、指定した UID のリストで作る。
     fn fake_messages(uids: &[u32]) -> Vec<FakeMessage> {
         uids.iter()
             .map(|&uid| FakeMessage {
@@ -577,341 +508,294 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn moves_matching_message_and_records_log_and_advances_last_uid() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+    /// 指定した UID のメールがあるメールボックスに対して、1回分の処理を行う。
+    /// この実行で新しく記録されたログ (UID と状態) を UID 昇順で返す。
+    fn run_once(
+        conn: &Connection,
+        mailbox_uids: &[u32],
+        limit: Option<usize>,
+        dry_run: bool,
+        classifier: &dyn EmailClassifier,
+    ) -> (PipelineSummary, Vec<(i64, String)>) {
+        let max_id_before = mail_log::list_recent(conn, None, 100_000)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0);
 
-        let addr = spawn_fake_server(fake_messages(&[2]));
+        let account = reload(conn);
+        let addr = spawn_fake_server(fake_messages(mailbox_uids));
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
         let mailbox = imap_conn.select("INBOX").unwrap();
 
         let categories = vec![spam_category(0.5)];
         let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, false, None);
-
+        let context = ClassificationContext {
+            categories: &categories,
+            questions: &questions,
+            classifier,
+            dry_run,
+            limit,
+        };
         let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(conn, &mut imap_conn, mailbox, &account, &context).unwrap();
 
-        assert_eq!(summary.moved, 1);
-        assert_eq!(summary.skipped, 0);
-        assert_eq!(summary.errors, 0);
+        let mut entries: Vec<(i64, String)> = mail_log::list_recent(conn, None, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.id > max_id_before)
+            .map(|e| (e.message_uid, e.status))
+            .collect();
+        entries.sort();
+        (summary, entries)
+    }
+
+    /// 上の `run_once` の結果から、"moved" になった UID だけを取り出す。
+    fn moved(entries: &[(i64, String)]) -> Vec<i64> {
+        entries
+            .iter()
+            .filter(|(_, status)| status == "moved")
+            .map(|(uid, _)| *uid)
+            .collect()
+    }
+
+    #[test]
+    fn moves_matching_message_records_log_and_marks_range() {
+        let conn = db::open_in_memory().unwrap();
+        let account = seed_account(&conn);
+
+        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.9));
+        assert_eq!((summary.moved, summary.skipped, summary.errors), (1, 0, 0));
+        assert_eq!(entries, vec![(2, "moved".to_string())]);
 
         let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].status, "moved");
         assert_eq!(logs[0].resolved_category.as_deref(), Some("spam"));
         assert_eq!(logs[0].moved_to_folder.as_deref(), Some("Junk"));
 
-        let updated = reload(&conn);
-        assert_eq!(updated.last_uid, 2);
+        assert_eq!(ranges(&conn), vec![(1, 2)]);
+        assert_eq!(reload(&conn).uid_validity, 42, "UIDVALIDITY も記録される");
     }
 
     #[test]
-    fn skips_message_below_threshold_but_still_advances_last_uid() {
+    fn skips_message_below_threshold_but_still_marks_it_processed() {
         let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        seed_account(&conn);
 
-        let addr = spawn_fake_server(fake_messages(&[2]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-        let mailbox = imap_conn.select("INBOX").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.1,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, false, None);
-
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-
-        assert_eq!(summary.moved, 0);
-        assert_eq!(summary.skipped, 1);
-
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
-        assert_eq!(logs[0].status, "skipped");
-        assert!(logs[0].moved_to_folder.is_none());
-
-        let updated = reload(&conn);
-        assert_eq!(updated.last_uid, 2);
+        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.1));
+        assert_eq!((summary.moved, summary.skipped), (0, 1));
+        assert_eq!(entries, vec![(2, "skipped".to_string())]);
+        assert_eq!(ranges(&conn), vec![(1, 2)]);
     }
 
     #[test]
-    fn dry_run_does_not_write_log_or_advance_last_uid() {
+    fn dry_run_does_not_write_log_or_ranges() {
         let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        seed_account(&conn);
 
-        let addr = spawn_fake_server(fake_messages(&[2]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-        let mailbox = imap_conn.select("INBOX").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, true, None); // dry_run
-
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-
+        let (summary, entries) = run_once(&conn, &[2], None, true, &spam(0.9));
         assert_eq!(summary.moved, 1);
-        assert!(mail_log::list_recent(&conn, Some(account.id), 10)
-            .unwrap()
-            .is_empty());
-
-        let unchanged = reload(&conn);
-        assert_eq!(unchanged.last_uid, 0);
+        assert!(entries.is_empty());
+        assert!(ranges(&conn).is_empty());
     }
 
     #[test]
-    fn classify_error_is_logged_and_stops_before_advancing_past_it() {
+    fn classify_error_is_logged_and_the_message_stays_unprocessed() {
         let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        seed_account(&conn);
 
-        let addr = spawn_fake_server(fake_messages(&[2]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-        let mailbox = imap_conn.select("INBOX").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = ErroringClassifier;
-        let context = ctx(&categories, &questions, &classifier, false, None);
-
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-
+        let (summary, entries) = run_once(&conn, &[2], None, false, &ErroringClassifier);
         assert_eq!(summary.errors, 1);
-        assert_eq!(summary.moved, 0);
-
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
-        assert_eq!(logs[0].status, "error");
-        assert!(logs[0].error_message.is_some());
-
-        let unchanged = reload(&conn);
-        assert_eq!(unchanged.last_uid, 0);
+        assert_eq!(entries, vec![(2, "error".to_string())]);
+        assert!(ranges(&conn).is_empty(), "次回再試行できるよう未処理のまま");
     }
 
     #[test]
-    fn already_processed_uid_is_not_refetched() {
+    fn already_processed_uids_are_not_judged_again() {
         let conn = db::open_in_memory().unwrap();
-        // fake サーバーは常に UID 2 のメールを返すため、last_uid=2 (処理済み)
-        // にしておけば、client 側の安全フィルタにより新規メール0件になる。
-        let account = seed_account(&conn, 2);
+        let account = seed_account(&conn);
+        let mut r = ProcessedRanges::default();
+        r.insert(1, 2);
+        processed::save(&conn, account.id, &r).unwrap();
 
-        let addr = spawn_fake_server(fake_messages(&[2]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-        let mailbox = imap_conn.select("INBOX").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![]);
-        let context = ctx(&categories, &questions, &classifier, false, None);
-
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-
-        assert_eq!(summary.moved, 0);
-        assert_eq!(summary.skipped, 0);
-        assert_eq!(summary.errors, 0);
-        assert!(mail_log::list_recent(&conn, Some(account.id), 10)
-            .unwrap()
-            .is_empty());
+        // 処理済みの UID 2 は (INBOX に残っていても) 再判定されない。
+        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.9));
+        assert_eq!((summary.moved, summary.skipped, summary.errors), (0, 0, 0));
+        assert!(entries.is_empty());
     }
 
     #[test]
-    fn limited_batch_picks_newest_first_and_leaves_ceiling_when_more_remain() {
+    fn limit_picks_newest_n_first() {
         let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        seed_account(&conn);
 
-        let addr = spawn_fake_server(fake_messages(&[10, 20, 30, 40, 50]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-        let mailbox = imap_conn.select("INBOX").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, false, Some(2));
-
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+        let (summary, entries) = run_once(&conn, &[10, 20, 30, 40, 50], Some(2), false, &spam(0.9));
         assert_eq!(summary.moved, 2);
-
-        // 新しい方 (UID 50, 40) だけが処理されている。
-        let mut logged_uids: Vec<i64> = mail_log::list_recent(&conn, Some(account.id), 10)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.message_uid)
-            .collect();
-        logged_uids.sort_unstable();
-        assert_eq!(logged_uids, vec![40, 50]);
-
-        let updated = reload(&conn);
-        assert_eq!(
-            updated.last_uid, 0,
-            "まだ遡り切っていないので last_uid は動かない"
-        );
-        assert_eq!(updated.scan_window_top_uid, 50, "走査開始時の最上位");
-        assert_eq!(updated.scan_ceiling_uid, 39, "次回は 39 以下から");
+        assert_eq!(moved(&entries), vec![40, 50]);
+        assert_eq!(ranges(&conn), vec![(40, 50)]);
     }
 
     #[test]
-    fn limited_batch_completes_full_sweep_across_repeated_calls() {
+    fn repeated_limit_runs_walk_backward_and_finish_without_duplicates() {
         let conn = db::open_in_memory().unwrap();
-        let mut account = seed_account(&conn, 0);
+        seed_account(&conn);
+        let uids = [10, 20, 30, 40, 50];
 
-        let addr = spawn_fake_server(fake_messages(&[10, 20, 30, 40, 50]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, false, Some(2));
-
-        // 1回目: 50, 40
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 0);
-        assert_eq!(account.scan_ceiling_uid, 39);
-
-        // 2回目: 30, 20
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 0);
-        assert_eq!(account.scan_ceiling_uid, 19);
-
-        // 3回目: 10 (これで全件処理完了 -> last_uid は境界の値ではなく
-        // 走査開始時の最上位 (50) まで一気に進む)。
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 50);
-        assert_eq!(account.scan_ceiling_uid, 0);
-        assert_eq!(account.scan_window_top_uid, 0);
-
-        // 5通すべてが1回ずつ処理されている (重複処理なし)。
-        let mut logged_uids: Vec<i64> = mail_log::list_recent(&conn, Some(account.id), 10)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.message_uid)
-            .collect();
-        logged_uids.sort_unstable();
-        assert_eq!(logged_uids, vec![10, 20, 30, 40, 50]);
+        // (この回で移動される UID, この回の後の処理済み区間)
+        type Step = (&'static [i64], Vec<(u32, u32)>);
+        let steps: [Step; 4] = [
+            (&[40, 50], vec![(40, 50)]),
+            (&[20, 30], vec![(20, 50)]),
+            (&[10], vec![(1, 50)]),
+            (&[], vec![(1, 50)]),
+        ];
+        for (expected_moved, expected_ranges) in steps {
+            let (_, entries) = run_once(&conn, &uids, Some(2), false, &spam(0.9));
+            assert_eq!(moved(&entries), expected_moved);
+            assert_eq!(ranges(&conn), expected_ranges);
+        }
     }
 
     #[test]
-    fn limited_batch_dry_run_previews_repeatedly_without_persisting_state() {
+    fn limit_dry_run_previews_the_same_batch_every_time() {
         let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
-
-        let addr = spawn_fake_server(fake_messages(&[10, 20, 30, 40, 50]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-        let classifier = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let context = ctx(&categories, &questions, &classifier, true, Some(2)); // dry_run
+        seed_account(&conn);
 
         for _ in 0..2 {
-            let mailbox = imap_conn.select("INBOX").unwrap();
-            let summary =
-                process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context)
-                    .unwrap();
+            let (summary, entries) =
+                run_once(&conn, &[10, 20, 30, 40, 50], Some(2), true, &spam(0.9));
             assert_eq!(summary.moved, 2);
+            assert!(entries.is_empty());
+            assert!(ranges(&conn).is_empty());
         }
-
-        // dry-run は何回呼んでも状態を変えないので、常に同じ (新しい方2件) を
-        // 表示し続ける。
-        let unchanged = reload(&conn);
-        assert_eq!(unchanged.last_uid, 0);
-        assert_eq!(unchanged.scan_ceiling_uid, 0);
-        assert_eq!(unchanged.scan_window_top_uid, 0);
-        assert!(mail_log::list_recent(&conn, Some(account.id), 10)
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
-    fn limited_batch_error_then_recovery_completes_the_sweep() {
+    fn limit_error_then_recovery_retries_from_the_failed_message() {
         let conn = db::open_in_memory().unwrap();
-        let mut account = seed_account(&conn, 0);
+        seed_account(&conn);
+        let uids = [10, 20, 30];
 
-        let addr = spawn_fake_server(fake_messages(&[10, 20, 30]));
-        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
-
-        let categories = vec![spam_category(0.5)];
-        let questions = build_questions(&categories);
-
-        // 1回目: 常にエラーになる分類器で失敗させる。降順の先頭 (UID 30) で
-        // 止まるはず。
-        let erroring = ErroringClassifier;
-        let erroring_ctx = ctx(&categories, &questions, &erroring, false, Some(2));
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &erroring_ctx)
-                .unwrap();
+        // 降順の先頭 (30) で失敗する: 何も処理済みにならない。
+        let (summary, entries) = run_once(&conn, &uids, Some(2), false, &ErroringClassifier);
         assert_eq!(summary.errors, 1);
+        assert_eq!(entries, vec![(30, "error".to_string())]);
+        assert!(ranges(&conn).is_empty());
 
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 0);
-        assert_eq!(
-            account.scan_ceiling_uid, 30,
-            "エラーになった UID 自体から再試行する"
-        );
-        assert_eq!(account.scan_window_top_uid, 30);
+        // 復旧後は 30 からやり直し、最終的に全件が1回ずつ移動される。
+        let mut all_moved = Vec::new();
+        for _ in 0..3 {
+            let (_, entries) = run_once(&conn, &uids, Some(2), false, &spam(0.9));
+            all_moved.extend(moved(&entries));
+        }
+        all_moved.sort_unstable();
+        assert_eq!(all_moved, vec![10, 20, 30]);
+        assert_eq!(ranges(&conn), vec![(1, 30)]);
+    }
 
-        // 2回目以降: 復旧した分類器で再試行すると、エラーだった 30 からやり直し、
-        // 最終的に全件処理し終える。
-        let recovered = MockClassifier::new(vec![ClassificationAnswer {
-            category_name: "spam".to_string(),
-            probability: 0.9,
-        }]);
-        let recovered_ctx = ctx(&categories, &questions, &recovered, false, Some(2));
+    /// 仕様の確認: 最新 UID 500 のとき N=100 で 401〜500 を処理し、150 通届いて
+    /// 最新が 650 になったら、次は 551〜650、その次は 501〜550 と 351〜400。
+    /// (件数を 1/10 にして同じ構造を検証する)
+    #[test]
+    fn new_mail_arriving_mid_sweep_is_handled_newest_first_without_gaps_or_duplicates() {
+        let conn = db::open_in_memory().unwrap();
+        seed_account(&conn);
+        let n = Some(10);
 
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        process_selected_account(&conn, &mut imap_conn, mailbox, &account, &recovered_ctx).unwrap();
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 0);
-        assert_eq!(account.scan_ceiling_uid, 19);
+        let initial: Vec<u32> = (1..=50).collect();
+        let (_, e) = run_once(&conn, &initial, n, false, &spam(0.9));
+        assert_eq!(moved(&e), (41..=50).collect::<Vec<i64>>());
+        assert_eq!(ranges(&conn), vec![(41, 50)]);
 
-        let mailbox = imap_conn.select("INBOX").unwrap();
-        process_selected_account(&conn, &mut imap_conn, mailbox, &account, &recovered_ctx).unwrap();
-        account = reload(&conn);
-        assert_eq!(account.last_uid, 30);
-        assert_eq!(account.scan_ceiling_uid, 0);
+        // 15 通届いて最新が 65 になる。
+        let after_arrival: Vec<u32> = (1..=65).collect();
+        let (_, e) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+        assert_eq!(moved(&e), (56..=65).collect::<Vec<i64>>());
+        assert_eq!(ranges(&conn), vec![(41, 50), (56, 65)]);
 
-        // UID 30 は「エラー (1回目)」と「移動成功 (再試行後)」の両方が
-        // 履歴として残る。10/20/30 それぞれ最終的に "moved" が1件ずつある。
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
-        let moved_uids: std::collections::BTreeSet<i64> = logs
-            .iter()
-            .filter(|e| e.status == "moved")
+        // 未処理のうち新しい方 10 件 = 51〜55 と 36〜40。
+        let (_, e) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+        assert_eq!(moved(&e), (36..=40).chain(51..=55).collect::<Vec<i64>>());
+        assert_eq!(ranges(&conn), vec![(36, 65)], "区間は1つにまとまる");
+
+        // 最後まで回し切ると、全 65 通がちょうど1回ずつ処理されている。
+        while {
+            let (s, _) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+            s.moved > 0
+        } {}
+        let mut all: Vec<i64> = mail_log::list_recent(&conn, None, 10_000)
+            .unwrap()
+            .into_iter()
             .map(|e| e.message_uid)
             .collect();
-        assert_eq!(
-            moved_uids,
-            std::collections::BTreeSet::from([10, 20, 30]),
-            "3件とも最終的には moved になっている"
-        );
-        let error_count = logs.iter().filter(|e| e.status == "error").count();
-        assert_eq!(error_count, 1, "UID 30 の初回失敗が1件だけ記録されている");
+        all.sort_unstable();
+        assert_eq!(all, (1..=65).collect::<Vec<i64>>());
+        assert_eq!(ranges(&conn), vec![(1, 65)]);
+    }
+
+    #[test]
+    fn mixing_limited_and_unlimited_runs_never_judges_a_message_twice() {
+        let conn = db::open_in_memory().unwrap();
+        seed_account(&conn);
+        let uids: Vec<u32> = (1..=50).collect();
+
+        let (_, e) = run_once(&conn, &uids, Some(10), false, &spam(0.9));
+        assert_eq!(moved(&e), (41..=50).collect::<Vec<i64>>());
+
+        // `--limit` なしの通常実行は、残りの 1〜40 だけを処理する。
+        let (_, e) = run_once(&conn, &uids, None, false, &spam(0.9));
+        assert_eq!(moved(&e), (1..=40).collect::<Vec<i64>>());
+        assert_eq!(ranges(&conn), vec![(1, 50)]);
+    }
+
+    #[test]
+    fn gaps_between_existing_uids_do_not_fragment_the_ranges() {
+        let conn = db::open_in_memory().unwrap();
+        seed_account(&conn);
+        // 3, 5, 9 以外の UID は (移動・削除済みで) 存在しない。
+        let uids = [3, 5, 9];
+
+        run_once(&conn, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&conn), vec![(9, 9)]);
+        run_once(&conn, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&conn), vec![(5, 9)], "5〜9 の隙間も含めて1区間");
+        run_once(&conn, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&conn), vec![(1, 9)]);
+
+        // 昇順の通常実行でも 1 区間にまとまる。
+        let conn = db::open_in_memory().unwrap();
+        seed_account(&conn);
+        run_once(&conn, &uids, None, false, &spam(0.9));
+        assert_eq!(ranges(&conn), vec![(1, 9)]);
+    }
+
+    #[test]
+    fn uid_validity_change_discards_previous_ranges() {
+        let conn = db::open_in_memory().unwrap();
+        let account = seed_account(&conn);
+        let mut r = ProcessedRanges::default();
+        r.insert(1, 10);
+        processed::save(&conn, account.id, &r).unwrap();
+        accounts::update_uid_validity(&conn, account.id, 99).unwrap(); // fake は 42 を返す
+
+        // 番号体系が変わったので、以前の区間 (1〜10) は無効: UID 5, 6 も処理される。
+        let (summary, _) = run_once(&conn, &[5, 6], None, false, &spam(0.9));
+        assert_eq!(summary.moved, 2);
+        assert_eq!(ranges(&conn), vec![(1, 6)]);
+        assert_eq!(reload(&conn).uid_validity, 42);
+    }
+
+    #[test]
+    fn completed_span_covers_the_expected_ranges() {
+        let c = [10, 20, 30, 40, 50];
+        // 新しい方から。
+        assert_eq!(completed_span(true, &c, 0, 0, Some(50)), None);
+        assert_eq!(completed_span(true, &c, 2, 0, Some(50)), Some((40, 50)));
+        assert_eq!(completed_span(true, &c, 5, 0, Some(50)), Some((1, 50)));
+        assert_eq!(completed_span(true, &c, 5, 7, Some(60)), Some((8, 60)));
+        // 昇順。
+        assert_eq!(completed_span(false, &c, 2, 0, Some(50)), Some((1, 20)));
+        assert_eq!(completed_span(false, &c, 5, 0, Some(55)), Some((1, 55)));
+        assert_eq!(completed_span(false, &[], 0, 3, None), None);
     }
 }

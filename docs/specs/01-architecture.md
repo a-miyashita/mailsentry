@@ -53,7 +53,7 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
         │ 9. IMAP MOVE 実行 (フォルダが無ければ作成)
         │ 10. classification_log に結果を記録
         ▼
-        │ 11. アカウントごとの last_uid を更新
+        │ 11. アカウントごとの処理済み UID 区間を更新
         ▼
 [ロックファイル解放・終了コード返却]
 ```

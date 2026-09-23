@@ -43,7 +43,7 @@ pub struct MailboxInfo {
     pub exists: u32,
 }
 
-/// `fetch_since_uid` で取得したメール1件分。
+/// `fetch_messages` で取得したメール1件分。
 #[derive(Debug, Clone)]
 pub struct FetchedMessage {
     pub uid: u32,
@@ -135,34 +135,54 @@ impl<T: Read + Write> ImapConnection<T> {
         })
     }
 
-    /// 選択中のフォルダから `since_uid` より大きい UID のメールを取得する
-    /// (呼び出し前に [`Self::select`] していること)。`BODY.PEEK` を使うため
-    /// `\Seen` フラグは変化しない。
-    pub fn fetch_since_uid(&mut self, since_uid: u32) -> Result<Vec<FetchedMessage>> {
-        let range = format!("{}:*", since_uid.saturating_add(1));
-        let fetches = self
+    /// 選択中のフォルダにある、`since_uid` より大きい UID の一覧を昇順で返す
+    /// (呼び出し前に [`Self::select`] していること)。UID 以外は転送しないため、
+    /// 未処理メールが大量にあっても軽い。
+    pub fn list_uids_since(&mut self, since_uid: u32) -> Result<Vec<u32>> {
+        let query = format!("UID {}:*", since_uid.saturating_add(1));
+        let found = self
             .session
-            .uid_fetch(&range, "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
+            .uid_search(&query)
             .map_err(|e| CoreError::Imap(e.to_string()))?;
+        // `N:*` は N が現在の最大 UID より大きいと、サーバーによっては最大 UID の
+        // メール1通を返す (RFC 3501 の `*` の解釈) ため、範囲外は自前で捨てる。
+        let mut uids: Vec<u32> = found.into_iter().filter(|&u| u > since_uid).collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
 
-        let mut messages = Vec::new();
-        for fetch in fetches.iter() {
-            let Some(uid) = fetch.uid else { continue };
-            // フォルダが空の場合など、サーバー実装によっては範囲外の応答が
-            // 返ることがあるため、念のため二重にフィルタする。
-            if uid <= since_uid {
-                continue;
+    /// 指定した UID のメールの本文・ヘッダーを取得する (呼び出し前に
+    /// [`Self::select`] していること)。返る順序は不定 (サーバー依存) なので、
+    /// 呼び出し側で必要なら並べ替えること。`BODY.PEEK` を使うため `\Seen` は
+    /// 変化しない。存在しない UID は結果に含まれない。
+    pub fn fetch_messages(&mut self, uids: &[u32]) -> Result<Vec<FetchedMessage>> {
+        // コマンドが長くなりすぎないよう、一定件数ずつ問い合わせる。
+        const CHUNK: usize = 50;
+
+        let mut messages = Vec::with_capacity(uids.len());
+        for chunk in uids.chunks(CHUNK) {
+            let set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = self
+                .session
+                .uid_fetch(&set, "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
+                .map_err(|e| CoreError::Imap(e.to_string()))?;
+
+            for fetch in fetches.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let envelope = fetch.envelope();
+                messages.push(FetchedMessage {
+                    uid,
+                    message_id: envelope.and_then(envelope_message_id),
+                    subject: envelope.and_then(envelope_subject),
+                    from: envelope.and_then(envelope_from),
+                    header: fetch.header().map(decode_lossy).unwrap_or_default(),
+                    body: fetch.text().map(decode_lossy).unwrap_or_default(),
+                });
             }
-
-            let envelope = fetch.envelope();
-            messages.push(FetchedMessage {
-                uid,
-                message_id: envelope.and_then(envelope_message_id),
-                subject: envelope.and_then(envelope_subject),
-                from: envelope.and_then(envelope_from),
-                header: fetch.header().map(decode_lossy).unwrap_or_default(),
-                body: fetch.text().map(decode_lossy).unwrap_or_default(),
-            });
         }
         Ok(messages)
     }
@@ -304,7 +324,7 @@ pub(crate) mod test_support {
     /// LOGIN / SELECT / LIST / UID FETCH / UID COPY / UID STORE / EXPUNGE /
     /// LOGOUT に対して、テストが必要とする範囲だけ応答する。`UID FETCH` は
     /// 要求された範囲に関わらず `messages` を全件返す (呼び出し側の
-    /// `fetch_since_uid` が自前で範囲外の UID を捨てるため、テストでは
+    /// `list_uids_since` が自前で範囲外の UID を捨てるため、テストでは
     /// これで十分)。
     pub(crate) fn spawn_fake_server(messages: Vec<FakeMessage>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -312,6 +332,8 @@ pub(crate) mod test_support {
 
         thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            // 応答を細かく分けて書くため、Nagle と遅延 ACK でテストが遅くならないようにする。
+            stream.set_nodelay(true).unwrap();
             let mut writer = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
 
@@ -354,8 +376,39 @@ pub(crate) mod test_support {
                         }
                     }
                     write_line(&mut writer, &format!("{tag} OK LIST completed"));
+                } else if upper.starts_with("UID SEARCH") {
+                    // `UID SEARCH UID <lo>:*` -> lo 以上の UID を返す。
+                    let lo = rest
+                        .split_whitespace()
+                        .last()
+                        .and_then(|range| range.split(':').next())
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    let uids: Vec<String> = messages
+                        .iter()
+                        .filter(|m| m.uid >= lo)
+                        .map(|m| m.uid.to_string())
+                        .collect();
+                    if uids.is_empty() {
+                        write_line(&mut writer, "* SEARCH");
+                    } else {
+                        write_line(&mut writer, &format!("* SEARCH {}", uids.join(" ")));
+                    }
+                    write_line(&mut writer, &format!("{tag} OK UID SEARCH completed"));
                 } else if upper.starts_with("UID FETCH") {
-                    for (idx, msg) in messages.iter().enumerate() {
+                    // `UID FETCH <set> (...)`: カンマ区切りの UID だけ返す。
+                    let requested: Vec<u32> = rest
+                        .split_whitespace()
+                        .nth(2)
+                        .unwrap_or("")
+                        .split(',')
+                        .filter_map(|n| n.parse().ok())
+                        .collect();
+                    for (idx, msg) in messages
+                        .iter()
+                        .filter(|m| requested.contains(&m.uid))
+                        .enumerate()
+                    {
                         write_line(
                             &mut writer,
                             &format!(
@@ -446,12 +499,12 @@ mod tests {
     }
 
     #[test]
-    fn fetch_since_uid_parses_envelope_and_body() {
+    fn fetch_messages_parses_envelope_and_body() {
         let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
-        let messages = conn.fetch_since_uid(1).unwrap();
+        let messages = conn.fetch_messages(&[2]).unwrap();
         assert_eq!(messages.len(), 1);
         let msg = &messages[0];
         assert_eq!(msg.uid, 2);
@@ -459,6 +512,46 @@ mod tests {
         assert_eq!(msg.from.as_deref(), Some("Alice <alice@example.com>"));
         assert!(msg.header.contains("Subject: hello"));
         assert!(msg.body.contains("This is the body."));
+    }
+
+    fn many(uids: &[u32]) -> Vec<FakeMessage> {
+        uids.iter()
+            .map(|&uid| FakeMessage {
+                uid,
+                ..FakeMessage::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_uids_since_returns_sorted_uids_above_the_watermark() {
+        let addr = spawn_fake_server(many(&[30, 10, 20, 40]));
+        let mut conn = connect(addr).unwrap();
+        conn.select("INBOX").unwrap();
+
+        assert_eq!(conn.list_uids_since(0).unwrap(), vec![10, 20, 30, 40]);
+        assert_eq!(conn.list_uids_since(20).unwrap(), vec![30, 40]);
+        // 範囲外 (最大 UID 以上) は空 (サーバーが最大 UID を返しても捨てる)。
+        assert!(conn.list_uids_since(40).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fetch_messages_returns_only_requested_uids_across_chunks() {
+        let uids: Vec<u32> = (1..=120).collect();
+        let addr = spawn_fake_server(many(&uids));
+        let mut conn = connect(addr).unwrap();
+        conn.select("INBOX").unwrap();
+
+        // 50 件ずつの分割 (3 回) をまたぐ指定でも、指定した UID だけが返る。
+        let wanted: Vec<u32> = (1..=120).step_by(2).collect();
+        let mut got: Vec<u32> = conn
+            .fetch_messages(&wanted)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.uid)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, wanted);
     }
 
     #[test]

@@ -46,7 +46,7 @@ imap.gmail.com:993 へ接続しています...
 
 ## 未検証の項目 (実アカウントでの確認が望ましい)
 
-- 実際のメールプロバイダでの `fetch_since_uid` (ENVELOPE の文字コード、
+- 実際のメールプロバイダでの `fetch_messages` (ENVELOPE の文字コード、
   日本語件名の MIME エンコード `=?UTF-8?B?...?=` は現状 lossy な UTF-8
   変換のみでデコードしていない。Phase 3 で正しくデコードする)
 - `move_message` によるフォルダ移動 (Gmail は「移動」の概念がラベル操作に

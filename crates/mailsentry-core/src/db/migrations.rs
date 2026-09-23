@@ -22,6 +22,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "scan_ceiling",
         sql: include_str!("migrations/0002_scan_ceiling.sql"),
     },
+    Migration {
+        version: 3,
+        name: "processed_ranges",
+        sql: include_str!("migrations/0003_processed_ranges.sql"),
+    },
 ];
 
 /// 未適用のマイグレーションを順番に適用する。既に適用済みのものはスキップする。
@@ -82,7 +87,13 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         apply_all(&conn).unwrap();
 
-        for table in ["accounts", "categories", "settings", "classification_log"] {
+        for table in [
+            "accounts",
+            "categories",
+            "settings",
+            "classification_log",
+            "processed_ranges",
+        ] {
             let exists: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -91,6 +102,70 @@ mod tests {
                 )
                 .unwrap();
             assert!(exists, "table {table} should exist");
+        }
+    }
+
+    /// 旧スキーマ (last_uid / scan_*) の DB を新スキーマへ移行しても、処理済みの
+    /// 範囲が失われず (=再判定されず)、旧カラムが取り除かれること。
+    #[test]
+    fn migration_3_carries_over_last_uid_and_in_progress_sweep() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );",
+        )
+        .unwrap();
+        for m in &MIGRATIONS[..2] {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [m.version],
+            )
+            .unwrap();
+        }
+        let add = |name: &str, last_uid: i64, ceiling: i64, top: i64| {
+            conn.execute(
+                "INSERT INTO accounts (name, imap_host, username, secret_ref, last_uid,
+                    scan_ceiling_uid, scan_window_top_uid)
+                 VALUES (?1, 'h', 'u', 's', ?2, ?3, ?4)",
+                rusqlite::params![name, last_uid, ceiling, top],
+            )
+            .unwrap();
+        };
+        add("plain", 100, 0, 0); // 昇順走査のみ: 1..=100 が処理済み
+        add("fresh", 0, 0, 0); // 何も処理していない
+        add("sweeping", 10, 39, 50); // 10 までと、遡り途中の 40..=50 が処理済み
+
+        apply_all(&conn).unwrap();
+
+        let ranges_of = |name: &str| -> Vec<(i64, i64)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT lo, hi FROM processed_ranges
+                     WHERE account_id = (SELECT id FROM accounts WHERE name = ?1) ORDER BY lo",
+                )
+                .unwrap();
+            stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(ranges_of("plain"), vec![(1, 100)]);
+        assert!(ranges_of("fresh").is_empty());
+        assert_eq!(ranges_of("sweeping"), vec![(1, 10), (40, 50)]);
+
+        for dropped in ["last_uid", "scan_ceiling_uid", "scan_window_top_uid"] {
+            let has: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name = ?1)",
+                    [dropped],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has, "{dropped} は取り除かれている");
         }
     }
 }

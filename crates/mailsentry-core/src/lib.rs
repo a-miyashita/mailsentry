@@ -17,6 +17,7 @@ pub mod log;
 pub mod models;
 pub mod paths;
 pub mod pipeline;
+pub mod processed;
 pub mod secret;
 pub mod settings;
 pub mod sorting;

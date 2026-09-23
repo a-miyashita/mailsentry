@@ -25,15 +25,28 @@
   パスワードへの参照 (実体は暗号文そのもの、または暗号文を指すID)。詳細は
   [ADR-0003](../adrs/0003-secret-storage.md) |
 | source_folder | TEXT | 走査対象フォルダ (既定 `INBOX`) |
-| last_uid | INTEGER | 直近まで処理した IMAP UID (UIDVALIDITY も別途保持) |
-| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は last_uid をリセット) |
-| scan_ceiling_uid | INTEGER | `--limit` によるバックワード走査 (docs/specs/05-config-tool-cli.md #4.1) で、
-  次回処理すべき範囲の上限。0 は走査を行っていない/前回で完了したことを意味する
-  (マイグレーション 0002、2026-09-24 追加) |
-| scan_window_top_uid | INTEGER | 上記バックワード走査を開始した時点での最上位 UID
-  (走査完了まで不変。走査完了時に `last_uid` をここまで一気に進める) |
+| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は処理済み区間 `processed_ranges` を破棄して最初からやり直す) |
 | enabled | INTEGER (bool) | 有効/無効フラグ |
 | created_at / updated_at | TEXT | |
+
+処理済みの UID は `accounts` ではなく次の `processed_ranges` で管理する
+(マイグレーション 0003、2026-09-24。従来の `last_uid` / `scan_ceiling_uid` /
+`scan_window_top_uid` は廃止)。
+
+## 2.1. `processed_ranges` — 処理済み UID の区間集合
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| account_id | INTEGER FK → accounts.id (ON DELETE CASCADE) | |
+| lo | INTEGER | 処理済み区間の下端 (UID、両端含む) |
+| hi | INTEGER | 処理済み区間の上端 (UID、両端含む) |
+
+主キーは `(account_id, lo)`。アカウントごとに、互いに重ならず隣接もしない区間の
+集合として保持する。「新しい方から N 件ずつ処理する」(`--limit`) と「未処理を昇順に
+全件処理する」を、途中で新着が届いても、どの順序で混ぜても、もれなく・だぶりなく
+処理するための状態 (詳細は `mailsentry-core::pipeline` のコメント参照)。
+存在しない UID (移動・削除済み) の隙間も区間に含めて記録するため、区間の数は
+通常少ないまま保たれる。
 
 > 複数 IMAP アカウントへの対応は確定要件 (2026-09-23 ヒアリングで確認)。
 > 本スキーマ・CLI は最初から複数アカウント登録を前提とする。
