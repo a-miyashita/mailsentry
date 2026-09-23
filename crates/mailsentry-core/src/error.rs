@@ -39,6 +39,18 @@ pub enum CoreError {
 
     #[error("鍵ファイルの形式が不正です: {path}")]
     InvalidKeyFile { path: PathBuf },
+
+    #[error("IMAP エラー: {0}")]
+    Imap(String),
+
+    #[error("IMAP サーバーへのログインに失敗しました: {0}")]
+    ImapLogin(String),
+
+    #[error("TLS エラー: {0}")]
+    Tls(String),
+
+    #[error("フォルダ '{folder}' が見つかりません (自動作成は無効になっています)")]
+    ImapFolderNotFound { folder: String },
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

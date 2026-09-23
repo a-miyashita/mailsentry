@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod categories;
 pub mod db;
 pub mod error;
+pub mod imap_client;
 pub mod log;
 pub mod models;
 pub mod paths;

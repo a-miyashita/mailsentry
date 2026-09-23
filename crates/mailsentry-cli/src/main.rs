@@ -1,8 +1,9 @@
 //! MailSentry 設定プログラム (CUI)。
 //!
 //! コマンド体系は docs/specs/05-config-tool-cli.md に準拠する。
-//! IMAP 接続確認・振り分けの手動実行・スケジューラ登録は、対応する Phase
-//! (docs/plans/01-mvp-implementation-plan.md) の実装が終わるまで未実装。
+//! `account test` は実装済み (Phase 2)。Jev 疎通確認・振り分けの手動実行・
+//! スケジューラ登録は、対応する Phase (docs/plans/01-mvp-implementation-plan.md)
+//! の実装が終わるまで未実装。
 
 use std::path::PathBuf;
 
@@ -258,8 +259,31 @@ fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountActi
             println!("アカウント '{name}' を削除しました");
         }
         AccountAction::Test { name } => {
-            let _ = name;
-            println!("IMAP 接続確認は Phase 2 で実装予定です (未実装)");
+            let account = accounts::find_by_name(conn, &name)?
+                .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
+            let password = secret_box.decrypt(&account.secret_ref)?;
+            let imap_account = mailsentry_core::imap_client::ImapAccount {
+                host: account.imap_host.clone(),
+                port: account.imap_port,
+                username: account.username.clone(),
+                password,
+            };
+            println!(
+                "{}:{} へ接続しています...",
+                imap_account.host, imap_account.port
+            );
+            let mut imap_conn = mailsentry_core::imap_client::connect(&imap_account)
+                .context("IMAP 接続に失敗しました")?;
+            let folders = imap_conn
+                .list_folders()
+                .context("フォルダ一覧の取得に失敗しました")?;
+            imap_conn.logout().context("ログアウトに失敗しました")?;
+
+            println!(
+                "接続に成功しました。フォルダ ({} 件): {}",
+                folders.len(),
+                folders.join(", ")
+            );
         }
     }
     Ok(())

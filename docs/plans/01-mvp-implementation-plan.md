@@ -30,12 +30,26 @@ mailsentry-core: 30 ユニットテスト (accounts/categories/settings/log/db/
 migrations/paths/secret 各モジュール) が通過、`cargo fmt`/`cargo clippy`
 (warnings を error 扱い) もクリーン。
 
-## Phase 2: IMAP クライアント
+## Phase 2: IMAP クライアント — 完了 (2026-09-23)
 
-- [ ] TLS 接続、ログイン、フォルダ一覧取得
-- [ ] 未処理メール取得 (UID ベース、UIDVALIDITY 変化時のフォールバック処理)
-- [ ] MOVE 操作 (フォルダ自動作成オプション込み)
-- [ ] 実アカウントに対する疎通確認手順をドキュメント化
+- [x] TLS 接続 (`rustls` + `rustls-native-certs`)、ログイン、フォルダ一覧取得
+  (`mailsentry-core::imap_client`)
+- [x] 未処理メール取得 (`fetch_since_uid`、UID ベース。`BODY.PEEK` を使い
+  `\Seen` を変化させない)。UIDVALIDITY 自体は `select()` の戻り値
+  (`MailboxInfo::uid_validity`) で取得できるようにしたが、変化時に
+  `last_uid` をリセットする判断ロジックは Phase 4 (sorter 側のポリシー) で実装
+- [x] メール移動 (`move_message`): `MOVE` 拡張 (RFC 6851) の対応状況に
+  依存しないよう `COPY` + `\Deleted` + `EXPUNGE` で実装。フォルダ自動作成
+  オプション込み
+- [x] `account test` サブコマンドを実装し、実アカウントでの疎通確認手順を
+  [docs/specs/06-imap-manual-verification.md](../specs/06-imap-manual-verification.md)
+  に記載
+
+fake IMAP サーバー (LOGIN/LIST/SELECT/UID FETCH/UID COPY/UID STORE/
+EXPUNGE/LOGOUT に応答) に対する結合テストを 6 件追加、mailsentry-core の
+テストは計 36 件。実プロバイダに対する検証は上記ドキュメントの手順に
+沿った手動確認が必要 (RFC 2047 ヘッダーデコードや Gmail 固有のラベル
+挙動など、Phase 3 以降で対応する既知の未検証事項も記載)。
 
 ## Phase 3: Jev クライアント
 

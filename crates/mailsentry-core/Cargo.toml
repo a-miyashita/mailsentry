@@ -10,6 +10,10 @@ thiserror.workspace = true
 chacha20poly1305.workspace = true
 base64.workspace = true
 home.workspace = true
+imap.workspace = true
+imap-proto.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

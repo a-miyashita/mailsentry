@@ -12,7 +12,7 @@ IMAP 接続でメールを分類 (迷惑メール等) し、カテゴリごと�
 Cargo workspace として以下の crate に分割している ([ADR-0002](docs/adrs/0002-crate-split.md))。
 
 - `mailsentry-core` — 共通ライブラリ (設定ストア・DB・シークレット管理・
-  今後 IMAP/Jev 連携を追加)
+  IMAP クライアント。今後 Jev 連携を追加)
 - `mailsentry-sorter` — 振り分けプログラム (スケジューラから起動されるバッチ)
 - `mailsentry-cli` — 設定プログラム (CUI)
 
@@ -39,8 +39,13 @@ cargo run -p mailsentry-cli -- jev set-key
 # 登録内容の確認
 cargo run -p mailsentry-cli -- account list
 cargo run -p mailsentry-cli -- category list
+
+# IMAP 疎通確認 (TLS 接続・ログイン・フォルダ一覧取得)
+cargo run -p mailsentry-cli -- account test work
 ```
 
-IMAP 接続・Jev 呼び出し・実際の振り分けは未実装 (実装プラン Phase 2〜4)。
-`account test` / `jev test` / `run` / `schedule *` は対応する Phase まで
-「未実装です」と表示するのみの状態。
+Jev 呼び出し・実際の振り分けは未実装 (実装プラン Phase 3〜4)。
+`jev test` / `run` / `schedule *` は対応する Phase まで「未実装です」と
+表示するのみの状態。実アカウントに対する IMAP 疎通確認の手順は
+[docs/specs/06-imap-manual-verification.md](docs/specs/06-imap-manual-verification.md)
+を参照。

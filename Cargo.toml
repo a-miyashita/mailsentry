@@ -23,3 +23,12 @@ base64 = "0.22"
 home = "0.5"
 rpassword = "7"
 tempfile = "3"
+# IMAP クライアント (docs/specs/03-classification-jev.md, 01-architecture.md)。
+# TLS は native-tls (OpenSSL への動的リンクを持ち込む) を避け、
+# rustls (純 Rust 実装) を使う。デフォルト機能 (native-tls) は無効化する。
+imap = { version = "2", default-features = false }
+# imap crate が Envelope/Address 型をこのクレートに委譲しているため、
+# 型注釈のために直接依存する (imap 2.4.1 は imap-proto 0.10 系を使用)。
+imap-proto = "0.10"
+rustls = "0.21"
+rustls-native-certs = "0.6"
