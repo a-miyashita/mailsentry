@@ -1,0 +1,14 @@
+[package]
+name = "mailsentry-sorter"
+version.workspace = true
+edition.workspace = true
+description = "MailSentry 振り分けプログラム (スケジューラから起動されるバッチ)"
+
+[[bin]]
+name = "mailsentry-sorter"
+path = "src/main.rs"
+
+[dependencies]
+mailsentry-core = { path = "../mailsentry-core" }
+anyhow.workspace = true
+clap.workspace = true

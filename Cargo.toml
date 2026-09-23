@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mailsentry-core",
+    "crates/mailsentry-sorter",
+    "crates/mailsentry-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# SQLite を静的リンクで埋め込む (docs/adrs/0001-storage-engine.md)
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# ローカルシークレット暗号化 (docs/adrs/0003-secret-storage.md)
+chacha20poly1305 = "0.10"
+base64 = "0.22"
+# ~/.mailsentry のようなホームディレクトリ直下のパスを XDG 規約に依らず解決する
+home = "0.5"
+rpassword = "7"
+tempfile = "3"

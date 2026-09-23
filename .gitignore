@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+
+# ローカル実行時に ~/.mailsentry 相当を作業ディレクトリ内に置いた場合に備えて
+*.db
+*.db-wal
+*.db-shm
+*.mailsentry.lock
+secret.key

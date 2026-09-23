@@ -1,0 +1,44 @@
+use std::path::PathBuf;
+
+/// `mailsentry-core` 全体で使うエラー型。
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error("ホームディレクトリを特定できませんでした")]
+    HomeDirNotFound,
+
+    #[error("設定ディレクトリの作成に失敗しました: {path}")]
+    ConfigDirCreate {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("ファイルのパーミッション設定に失敗しました: {path}")]
+    SetPermissions {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("データベースエラー")]
+    Db(#[from] rusqlite::Error),
+
+    #[error("I/O エラー")]
+    Io(#[from] std::io::Error),
+
+    #[error("マイグレーションに失敗しました: {0}")]
+    Migration(String),
+
+    #[error("シークレットの暗号化に失敗しました")]
+    Encrypt,
+
+    #[error(
+        "シークレットの復号に失敗しました(鍵ファイルの不一致、またはデータ破損の可能性があります)"
+    )]
+    Decrypt,
+
+    #[error("鍵ファイルの形式が不正です: {path}")]
+    InvalidKeyFile { path: PathBuf },
+}
+
+pub type Result<T> = std::result::Result<T, CoreError>;

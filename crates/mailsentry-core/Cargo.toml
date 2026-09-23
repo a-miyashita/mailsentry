@@ -1,0 +1,15 @@
+[package]
+name = "mailsentry-core"
+version.workspace = true
+edition.workspace = true
+description = "MailSentry の共通ライブラリ (設定ストア・IMAP/Jev 連携・振り分けロジック)"
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+chacha20poly1305.workspace = true
+base64.workspace = true
+home.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

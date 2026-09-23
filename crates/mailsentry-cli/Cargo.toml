@@ -1,0 +1,16 @@
+[package]
+name = "mailsentry-cli"
+version.workspace = true
+edition.workspace = true
+description = "MailSentry 設定プログラム (CUI)"
+
+[[bin]]
+name = "mailsentry-cli"
+path = "src/main.rs"
+
+[dependencies]
+mailsentry-core = { path = "../mailsentry-core" }
+anyhow.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+rusqlite.workspace = true

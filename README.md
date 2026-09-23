@@ -1,1 +1,46 @@
 # mailsentry
+
+IMAP 接続でメールを分類 (迷惑メール等) し、カテゴリごとにフォルダへ振り分ける
+ツール。分類には TypeSafe AI の Jev を使用する。
+
+- 仕様: [`docs/specs/`](docs/specs/)
+- 実装プラン: [`docs/plans/`](docs/plans/)
+- 設計判断の記録 (ADR): [`docs/adrs/`](docs/adrs/)
+
+## 構成
+
+Cargo workspace として以下の crate に分割している ([ADR-0002](docs/adrs/0002-crate-split.md))。
+
+- `mailsentry-core` — 共通ライブラリ (設定ストア・DB・シークレット管理・
+  今後 IMAP/Jev 連携を追加)
+- `mailsentry-sorter` — 振り分けプログラム (スケジューラから起動されるバッチ)
+- `mailsentry-cli` — 設定プログラム (CUI)
+
+設定は `~/.mailsentry/mailsentry.db` (SQLite, `rusqlite` の `bundled` feature
+で静的リンク) に保存する。
+
+## ビルド・テスト
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## 使い方 (現状の実装範囲)
+
+```sh
+# アカウント・カテゴリ・Jev API キーの登録
+cargo run -p mailsentry-cli -- account add --name work --host imap.example.com --username user@example.com
+cargo run -p mailsentry-cli -- category add --name newsletter --target-folder Newsletters --instructions "..."
+cargo run -p mailsentry-cli -- jev set-key
+
+# 登録内容の確認
+cargo run -p mailsentry-cli -- account list
+cargo run -p mailsentry-cli -- category list
+```
+
+IMAP 接続・Jev 呼び出し・実際の振り分けは未実装 (実装プラン Phase 2〜4)。
+`account test` / `jev test` / `run` / `schedule *` は対応する Phase まで
+「未実装です」と表示するのみの状態。

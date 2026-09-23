@@ -1,0 +1,414 @@
+//! MailSentry 設定プログラム (CUI)。
+//!
+//! コマンド体系は docs/specs/05-config-tool-cli.md に準拠する。
+//! IMAP 接続確認・振り分けの手動実行・スケジューラ登録は、対応する Phase
+//! (docs/plans/01-mvp-implementation-plan.md) の実装が終わるまで未実装。
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use mailsentry_core::models::{NewAccount, NewCategory};
+use mailsentry_core::secret::SecretBox;
+use mailsentry_core::{accounts, categories, db, log as mail_log, settings, MailSentryPaths};
+use rusqlite::Connection;
+
+const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
+
+#[derive(Parser, Debug)]
+#[command(name = "mailsentry-cli", version, about)]
+struct Cli {
+    /// 設定ディレクトリ (既定: ~/.mailsentry)
+    #[arg(long, global = true)]
+    config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// IMAP アカウントの管理
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// 分類カテゴリの管理
+    Category {
+        #[command(subcommand)]
+        action: CategoryAction,
+    },
+    /// Jev API キーの管理
+    Jev {
+        #[command(subcommand)]
+        action: JevAction,
+    },
+    /// スケジューラ (タスクスケジューラ/cron) への登録 (Phase 6 で実装予定)
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// 振り分けを手動で1回実行する (Phase 4 で実装予定)
+    Run(RunArgs),
+    /// 実行ログの管理
+    Log {
+        #[command(subcommand)]
+        action: LogAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LogAction {
+    /// 直近の実行ログを表示する
+    Show(LogArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum AccountAction {
+    /// アカウントを追加する
+    Add(AccountAddArgs),
+    /// 登録済みアカウントを一覧表示する
+    List,
+    /// アカウントを削除する
+    Remove { name: String },
+    /// IMAP 接続確認 (Phase 2 で実装予定)
+    Test { name: String },
+}
+
+#[derive(Args, Debug)]
+struct AccountAddArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    host: String,
+    #[arg(long, default_value_t = 993)]
+    port: u16,
+    #[arg(long)]
+    username: String,
+    /// IMAP パスワード (省略時は対話的にマスク入力で受け取る。
+    /// シェル履歴に残るため、対話入力の利用を推奨)
+    #[arg(long)]
+    password: Option<String>,
+    #[arg(long, default_value = "INBOX")]
+    source_folder: String,
+    #[arg(long, default_value_t = true)]
+    tls: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum CategoryAction {
+    Add(CategoryAddArgs),
+    List,
+    /// 既存カテゴリの一部フィールドを変更する (指定した項目のみ更新)
+    Edit(CategoryEditArgs),
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Args, Debug)]
+struct CategoryAddArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    target_folder: String,
+    /// Jev に渡す判定基準の説明文
+    #[arg(long)]
+    instructions: String,
+    #[arg(long, default_value_t = 0.5)]
+    threshold: f64,
+    /// 複数カテゴリがマッチした場合の優先順位 (小さいほど優先)
+    #[arg(long, default_value_t = 100)]
+    priority: i64,
+}
+
+#[derive(Args, Debug)]
+struct CategoryEditArgs {
+    name: String,
+    #[arg(long)]
+    target_folder: Option<String>,
+    #[arg(long)]
+    instructions: Option<String>,
+    #[arg(long)]
+    threshold: Option<f64>,
+    #[arg(long)]
+    priority: Option<i64>,
+    /// カテゴリを有効化する (`--disable` と同時指定不可)
+    #[arg(long, conflicts_with = "disable")]
+    enable: bool,
+    /// カテゴリを無効化する (`--enable` と同時指定不可)
+    #[arg(long, conflicts_with = "enable")]
+    disable: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum JevAction {
+    /// API キーを設定する (省略時は対話的にマスク入力で受け取る)
+    SetKey(SetKeyArgs),
+    /// 設定済みの API キーをマスクして表示する
+    ShowKey,
+    /// サンプルテキストで疎通確認する (Phase 3 で実装予定)
+    Test,
+}
+
+#[derive(Args, Debug)]
+struct SetKeyArgs {
+    /// Jev API キー (省略時は対話的にマスク入力で受け取る。
+    /// シェル履歴に残るため、対話入力の利用を推奨)
+    #[arg(long)]
+    key: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum ScheduleAction {
+    Install,
+    Status,
+    Uninstall,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[arg(long)]
+    once: bool,
+    #[arg(long)]
+    account: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+struct LogArgs {
+    #[arg(long)]
+    account: Option<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: i64,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let paths = match &cli.config_dir {
+        Some(dir) => MailSentryPaths::with_root(dir),
+        None => MailSentryPaths::resolve()?,
+    };
+    paths.ensure_created()?;
+    let conn = db::open(&paths.db_path())?;
+    let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
+
+    match cli.command {
+        Command::Account { action } => handle_account(&conn, &secret_box, action)?,
+        Command::Category { action } => handle_category(&conn, action)?,
+        Command::Jev { action } => handle_jev(&conn, &secret_box, action)?,
+        Command::Schedule { action } => handle_schedule(action),
+        Command::Run(args) => handle_run(args),
+        Command::Log { action } => match action {
+            LogAction::Show(args) => handle_log(&conn, args)?,
+        },
+    }
+
+    Ok(())
+}
+
+fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountAction) -> Result<()> {
+    match action {
+        AccountAction::Add(args) => {
+            let password = match args.password {
+                Some(p) => p,
+                None => rpassword::prompt_password("IMAP パスワード: ")
+                    .context("パスワードの入力に失敗しました")?,
+            };
+            let secret_ref = secret_box.encrypt(&password)?;
+            let id = accounts::insert(
+                conn,
+                &NewAccount {
+                    name: args.name.clone(),
+                    imap_host: args.host,
+                    imap_port: args.port,
+                    imap_use_tls: args.tls,
+                    username: args.username,
+                    secret_ref,
+                    source_folder: args.source_folder,
+                },
+            )?;
+            println!("アカウント '{}' を追加しました (id={id})", args.name);
+        }
+        AccountAction::List => {
+            let list = accounts::list(conn)?;
+            if list.is_empty() {
+                println!("登録されているアカウントはありません。");
+            }
+            for a in list {
+                println!(
+                    "{:<20} {}:{} ({})  user={}  folder={}  enabled={}",
+                    a.name,
+                    a.imap_host,
+                    a.imap_port,
+                    if a.imap_use_tls { "TLS" } else { "plain" },
+                    a.username,
+                    a.source_folder,
+                    a.enabled
+                );
+            }
+        }
+        AccountAction::Remove { name } => {
+            let deleted = accounts::delete_by_name(conn, &name)?;
+            if deleted == 0 {
+                bail!("アカウント '{name}' は見つかりませんでした");
+            }
+            println!("アカウント '{name}' を削除しました");
+        }
+        AccountAction::Test { name } => {
+            let _ = name;
+            println!("IMAP 接続確認は Phase 2 で実装予定です (未実装)");
+        }
+    }
+    Ok(())
+}
+
+fn handle_category(conn: &Connection, action: CategoryAction) -> Result<()> {
+    match action {
+        CategoryAction::Add(args) => {
+            let id = categories::insert(
+                conn,
+                &NewCategory {
+                    name: args.name.clone(),
+                    jev_instructions: Some(args.instructions),
+                    target_folder: args.target_folder,
+                    threshold: args.threshold,
+                    priority: args.priority,
+                    create_folder_if_missing: true,
+                },
+            )?;
+            println!("カテゴリ '{}' を追加しました (id={id})", args.name);
+        }
+        CategoryAction::List => {
+            let list = categories::list(conn)?;
+            if list.is_empty() {
+                println!("登録されているカテゴリはありません。");
+            }
+            for c in list {
+                println!(
+                    "{:<15} priority={:<4} threshold={:<4} folder={:<15} enabled={}",
+                    c.name, c.priority, c.threshold, c.target_folder, c.enabled
+                );
+            }
+        }
+        CategoryAction::Edit(args) => {
+            let patch = mailsentry_core::models::CategoryUpdate {
+                jev_instructions: args.instructions,
+                target_folder: args.target_folder,
+                threshold: args.threshold,
+                priority: args.priority,
+                create_folder_if_missing: None,
+            };
+            let affected = categories::update(conn, &args.name, &patch)?;
+            if affected == 0 {
+                bail!("カテゴリ '{}' は見つかりませんでした", args.name);
+            }
+            if args.enable {
+                categories::set_enabled(conn, &args.name, true)?;
+            } else if args.disable {
+                categories::set_enabled(conn, &args.name, false)?;
+            }
+            println!("カテゴリ '{}' を更新しました", args.name);
+        }
+        CategoryAction::Remove { name } => {
+            let deleted = categories::delete_by_name(conn, &name)?;
+            if deleted == 0 {
+                bail!("カテゴリ '{name}' は見つかりませんでした");
+            }
+            println!("カテゴリ '{name}' を削除しました");
+        }
+    }
+    Ok(())
+}
+
+fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> Result<()> {
+    match action {
+        JevAction::SetKey(args) => {
+            let key = match args.key {
+                Some(k) => k,
+                None => rpassword::prompt_password("Jev API キー: ")
+                    .context("API キーの入力に失敗しました")?,
+            };
+            let encrypted = secret_box.encrypt(&key)?;
+            settings::set(conn, JEV_API_KEY_SETTING, &encrypted)?;
+            println!("Jev API キーを保存しました");
+        }
+        JevAction::ShowKey => match settings::get(conn, JEV_API_KEY_SETTING)? {
+            Some(encrypted) => {
+                let key = secret_box.decrypt(&encrypted)?;
+                println!("{}", mask(&key));
+            }
+            None => println!("Jev API キーは未設定です"),
+        },
+        JevAction::Test => {
+            println!("Jev への疎通確認は Phase 3 で実装予定です (未実装)");
+        }
+    }
+    Ok(())
+}
+
+fn handle_schedule(action: ScheduleAction) {
+    let _ = action;
+    println!("スケジューラ連携は Phase 6 で実装予定です (未実装)");
+}
+
+fn handle_run(args: RunArgs) {
+    let _ = args;
+    println!("振り分けの手動実行は Phase 4 で実装予定です (未実装)");
+}
+
+fn handle_log(conn: &Connection, args: LogArgs) -> Result<()> {
+    let account_id = match &args.account {
+        Some(name) => Some(
+            accounts::find_by_name(conn, name)?
+                .with_context(|| format!("アカウント '{name}' が見つかりません"))?
+                .id,
+        ),
+        None => None,
+    };
+    let entries = mail_log::list_recent(conn, account_id, args.limit)?;
+    if entries.is_empty() {
+        println!("ログはまだありません。");
+    }
+    for e in entries {
+        println!(
+            "[{}] account_id={} uid={} status={} category={:?} folder={:?}",
+            e.processed_at,
+            e.account_id,
+            e.message_uid,
+            e.status,
+            e.resolved_category,
+            e.moved_to_folder
+        );
+    }
+    Ok(())
+}
+
+/// API キー等を画面表示する際、先頭・末尾数文字だけ残して隠す。
+fn mask(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        "*".repeat(chars.len())
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}****{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_hides_middle_of_long_secret() {
+        assert_eq!(mask("sk-abcdefghijklmnop"), "sk-a****mnop");
+    }
+
+    #[test]
+    fn mask_fully_hides_short_secret() {
+        assert_eq!(mask("short"), "*****");
+    }
+}
