@@ -5,26 +5,39 @@
 //! `mailsentry-sorter` (スケジューラからの定期実行) と `mailsentry-cli run`
 //! (手動実行) の両方から共通で呼び出される。
 //!
-//! **UID 進捗の扱い:** メールは UID 昇順に処理し、`accounts.last_uid` は
-//! 「連続して成功 (moved/skipped) した」末尾の UID まで進める。分類/移動で
-//! エラーが起きた時点でそのアカウントの処理を打ち切ることで、エラーになった
-//! メールを失わず次回実行時に再試行できるようにしている。一方で、既に
-//! `skipped` と判定した (マッチするカテゴリが無かった) メールは、そこより後で
-//! エラーが起きない限り再度 Jev に問い合わせない。
+//! **UID 進捗の扱い:** メールは UID 昇順に処理し、1通終えるごとに
+//! `accounts.last_uid` を進める (途中で強制終了しても処理済み分を失わない)。
+//!
+//! **失敗の扱い:** 1通の失敗で後続のメールを止めない。失敗したメールは
+//! 再試行待ち (`message_retries`) に記録して先へ進み、次回の実行の最初に
+//! 再試行する。ただし、次の場合は障害とみなしてそのアカウントの処理を打ち切る。
+//!
+//! - API キー不正・レート制限: どのメールでも失敗するため、すぐ打ち切る。
+//!   そのメールは失敗回数に数えず、`last_uid` も進めない。
+//! - 連続 [`MAX_CONSECUTIVE_FAILURES`] 件の失敗: Jev や IMAP の障害とみなす。
+//!   再試行の時点で既にこの状態なら、新着は1通だけ試し、それも失敗すれば
+//!   記録せずに終える (障害が長引いても再試行待ちを増やさないため)。
 
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
-
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::imap_client::{self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo};
-use crate::jev_client::{
-    ClassificationAnswer, ClassificationQuestion, EmailClassifier, EmailState,
-};
-use crate::models::{Account, Category, NewLogEntry};
+use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClassifier};
+use crate::mime;
+use crate::models::{Account, Category, NewLogEntry, RetryEntry};
 use crate::secret::SecretBox;
 use crate::sorting::{self, ResolvedCategory};
-use crate::{accounts, log as mail_log};
+use crate::store::Store;
+
+/// これだけ連続で失敗したら、個々のメールではなくサービス側の障害とみなす。
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// 再試行を諦める条件。回数と経過時間の両方を満たすまで続ける
+/// (実行間隔が短くても、数時間程度の障害で諦めないようにするため)。
+const MAX_ATTEMPTS: u32 = 5;
+const MIN_RETRY_PERIOD_SECS: i64 = 24 * 60 * 60;
 
 /// 1回の実行 (`run`) 全体の集計。
 #[derive(Debug, Default, Clone, Copy)]
@@ -70,7 +83,7 @@ pub fn build_questions(categories: &[Category]) -> Vec<ClassificationQuestion> {
 /// 複数アカウントを順に処理する。1アカウントでの失敗は他アカウントの処理を
 /// 妨げない (エラーはログ出力のうえ summary に集計される)。
 pub fn run(
-    conn: &Connection,
+    store: &dyn Store,
     secret_box: &SecretBox,
     target_accounts: &[Account],
     categories: &[Category],
@@ -87,7 +100,7 @@ pub fn run(
     let mut summary = PipelineSummary::default();
 
     for account in target_accounts {
-        match process_account(conn, secret_box, account, &ctx) {
+        match process_account(store, secret_box, account, &ctx) {
             Ok(account_summary) => summary.merge(account_summary),
             Err(e) => {
                 eprintln!(
@@ -103,7 +116,7 @@ pub fn run(
 }
 
 fn process_account(
-    conn: &Connection,
+    store: &dyn Store,
     secret_box: &SecretBox,
     account: &Account,
     ctx: &ClassificationContext<'_>,
@@ -119,7 +132,7 @@ fn process_account(
     let mut imap_conn = imap_client::connect(&imap_account)?;
     let mailbox = imap_conn.select(&account.source_folder)?;
 
-    let summary = process_selected_account(conn, &mut imap_conn, mailbox, account, ctx)?;
+    let summary = process_selected_account(store, &mut imap_conn, mailbox, account, ctx)?;
 
     imap_conn.logout()?;
     Ok(summary)
@@ -130,141 +143,266 @@ fn process_account(
 /// テストで TLS を介さない fake サーバー接続を使えるようにするため
 /// (`crate::imap_client::test_support` 参照)。
 pub(crate) fn process_selected_account<T: Read + Write>(
-    conn: &Connection,
+    store: &dyn Store,
     imap_conn: &mut ImapConnection<T>,
     mailbox: MailboxInfo,
     account: &Account,
     ctx: &ClassificationContext<'_>,
 ) -> Result<PipelineSummary> {
-    let since_uid =
-        if account.uid_validity != 0 && account.uid_validity != mailbox.uid_validity as i64 {
-            eprintln!(
-                "アカウント '{}': UIDVALIDITY が変化しました ({} -> {})。最初から再走査します。",
-                account.name, account.uid_validity, mailbox.uid_validity
-            );
-            0
-        } else {
-            account.last_uid.max(0) as u32
-        };
+    let uid_validity_changed =
+        account.uid_validity != 0 && account.uid_validity != mailbox.uid_validity as i64;
+    let since_uid = if uid_validity_changed {
+        eprintln!(
+            "アカウント '{}': UIDVALIDITY が変化しました ({} -> {})。最初から再走査します。",
+            account.name, account.uid_validity, mailbox.uid_validity
+        );
+        0
+    } else {
+        account.last_uid.max(0) as u32
+    };
 
-    let mut messages = imap_conn.fetch_since_uid(since_uid)?;
-    messages.sort_by_key(|m| m.uid);
+    let mut session = AccountSession {
+        store,
+        imap_conn,
+        account,
+        uid_validity: mailbox.uid_validity as i64,
+        ctx,
+        summary: PipelineSummary::default(),
+        consecutive_failures: 0,
+    };
 
-    println!(
-        "アカウント '{}': {} 件の未処理メールを処理します。",
-        account.name,
-        messages.len()
-    );
+    if uid_validity_changed && !ctx.dry_run {
+        store.delete_all_retries(account)?;
+    }
+    session.save_progress(since_uid)?;
 
-    let mut summary = PipelineSummary::default();
-    let mut high_water_uid = since_uid;
+    if !uid_validity_changed && session.retry_failed_messages()?.is_break() {
+        return Ok(session.summary);
+    }
+    session.process_new_messages(since_uid)?;
+    Ok(session.summary)
+}
 
-    for message in &messages {
-        let state = EmailState {
-            headers: message.header.clone(),
-            body: message.body.clone(),
-        };
+/// 1通の処理結果。
+enum Outcome {
+    /// 移動、または対象外と判定した。
+    Done,
+    /// このメールの処理に失敗した。
+    Failed(CoreError),
+}
 
-        let answers = match ctx.classifier.classify(&state, ctx.questions) {
-            Ok(answers) => answers,
-            Err(e) => {
-                eprintln!(
-                    "アカウント '{}' UID {}: Jev 分類に失敗しました: {e}",
-                    account.name, message.uid
-                );
-                if !ctx.dry_run {
-                    record_log(
-                        conn,
-                        account.id,
-                        message,
-                        None,
-                        None,
-                        "error",
-                        Some(e.to_string()),
-                    )?;
+/// 1アカウント分の処理状態。
+struct AccountSession<'a, T: Read + Write> {
+    store: &'a dyn Store,
+    imap_conn: &'a mut ImapConnection<T>,
+    account: &'a Account,
+    uid_validity: i64,
+    ctx: &'a ClassificationContext<'a>,
+    summary: PipelineSummary,
+    consecutive_failures: u32,
+}
+
+impl<T: Read + Write> AccountSession<'_, T> {
+    /// 前回までに失敗したメールを再試行する。
+    /// `Break` は、新着も処理せずこのアカウントを打ち切るべきことを表す。
+    fn retry_failed_messages(&mut self) -> Result<ControlFlow<()>> {
+        let pending = self.store.list_retries(self.account)?;
+        let uids: Vec<u32> = pending.iter().map(|r| r.message_uid).collect();
+        let mut messages = self.imap_conn.fetch_uids(&uids)?;
+        messages.sort_by_key(|m| m.uid);
+
+        // ユーザーが移動・削除したメールは、再試行の必要がない。
+        if !self.ctx.dry_run {
+            for uid in uids {
+                if !messages.iter().any(|m| m.uid == uid) {
+                    self.store.delete_retry(self.account, uid)?;
                 }
-                summary.errors += 1;
+            }
+        }
+
+        for message in &messages {
+            if self.outage_suspected() {
                 break;
             }
-        };
-
-        let resolved = sorting::resolve_category(ctx.categories, &answers);
-
-        if ctx.dry_run {
-            print_dry_run(message.uid, resolved.as_ref());
-            match resolved {
-                Some(_) => summary.moved += 1,
-                None => summary.skipped += 1,
-            }
-            high_water_uid = message.uid;
-            continue;
-        }
-
-        match &resolved {
-            Some(r) => {
-                if let Err(e) = imap_conn.move_message(
-                    message.uid,
-                    &r.target_folder,
-                    r.create_folder_if_missing,
-                ) {
-                    eprintln!(
-                        "アカウント '{}' UID {}: フォルダ移動に失敗しました: {e}",
-                        account.name, message.uid
-                    );
-                    record_log(
-                        conn,
-                        account.id,
-                        message,
-                        Some(&answers),
-                        None,
-                        "error",
-                        Some(e.to_string()),
-                    )?;
-                    summary.errors += 1;
-                    break;
+            match self.process_message(message)? {
+                Outcome::Done => {
+                    if !self.ctx.dry_run {
+                        self.store.delete_retry(self.account, message.uid)?;
+                    }
                 }
-                println!(
-                    "  UID {}: '{}' (確率 {:.2}) -> '{}' へ移動しました",
-                    message.uid, r.category_name, r.probability, r.target_folder
-                );
-                record_log(
-                    conn,
-                    account.id,
-                    message,
-                    Some(&answers),
-                    Some(r),
-                    "moved",
-                    None,
-                )?;
-                summary.moved += 1;
-            }
-            None => {
-                record_log(
-                    conn,
-                    account.id,
-                    message,
-                    Some(&answers),
-                    None,
-                    "skipped",
-                    None,
-                )?;
-                summary.skipped += 1;
+                Outcome::Failed(e) if affects_every_message(&e) => {
+                    self.report_abort();
+                    return Ok(ControlFlow::Break(()));
+                }
+                Outcome::Failed(e) => self.record_failure(message, &e)?,
             }
         }
-
-        high_water_uid = message.uid;
+        Ok(ControlFlow::Continue(()))
     }
 
-    if !ctx.dry_run {
-        accounts::update_last_uid(
-            conn,
-            account.id,
-            high_water_uid as i64,
-            mailbox.uid_validity as i64,
+    fn process_new_messages(&mut self, since_uid: u32) -> Result<()> {
+        let mut messages = self.imap_conn.fetch_since_uid(since_uid)?;
+        messages.sort_by_key(|m| m.uid);
+
+        println!(
+            "アカウント '{}': {} 件の未処理メールを処理します。",
+            self.account.name,
+            messages.len()
+        );
+
+        for message in &messages {
+            let probing = self.outage_suspected();
+            if let Outcome::Failed(e) = self.process_message(message)? {
+                if probing || affects_every_message(&e) {
+                    self.report_abort();
+                    return Ok(());
+                }
+                self.record_failure(message, &e)?;
+            }
+            self.save_progress(message.uid)?;
+
+            if self.outage_suspected() {
+                self.report_abort();
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// 1通を分類し、必要なら移動して、結果をログに記録する。
+    fn process_message(&mut self, message: &FetchedMessage) -> Result<Outcome> {
+        let state = mime::to_email_state(&message.raw());
+        let answers = match self.ctx.classifier.classify(&state, self.ctx.questions) {
+            Ok(answers) => answers,
+            Err(e) => return self.fail(message, None, "Jev 分類", e),
+        };
+        let resolved = sorting::resolve_category(self.ctx.categories, &answers);
+
+        if self.ctx.dry_run {
+            print_dry_run(message.uid, resolved.as_ref());
+        } else if let Some(r) = &resolved {
+            if let Err(e) = self.imap_conn.move_message(
+                message.uid,
+                &r.target_folder,
+                r.create_folder_if_missing,
+            ) {
+                return self.fail(message, Some(&answers), "フォルダ移動", e);
+            }
+            println!(
+                "  UID {}: '{}' (確率 {:.2}) -> '{}' へ移動しました",
+                message.uid, r.category_name, r.probability, r.target_folder
+            );
+        }
+
+        let status = if resolved.is_some() {
+            self.summary.moved += 1;
+            "moved"
+        } else {
+            self.summary.skipped += 1;
+            "skipped"
+        };
+        self.record_log(message, Some(&answers), resolved.as_ref(), status, None)?;
+        self.consecutive_failures = 0;
+        Ok(Outcome::Done)
+    }
+
+    fn fail(
+        &mut self,
+        message: &FetchedMessage,
+        answers: Option<&[ClassificationAnswer]>,
+        step: &str,
+        error: CoreError,
+    ) -> Result<Outcome> {
+        eprintln!(
+            "アカウント '{}' UID {}: {step}に失敗しました: {error}",
+            self.account.name, message.uid
+        );
+        self.record_log(message, answers, None, "error", Some(error.to_string()))?;
+        self.summary.errors += 1;
+        self.consecutive_failures += 1;
+        Ok(Outcome::Failed(error))
+    }
+
+    /// 失敗を再試行待ちに記録する。上限に達したメールは諦め、受信箱に残す。
+    fn record_failure(&self, message: &FetchedMessage, error: &CoreError) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        let now = unix_now();
+        let entry = self
+            .store
+            .record_retry(self.account, message.uid, &error.to_string(), now)?;
+        if should_give_up(&entry, now) {
+            eprintln!(
+                "アカウント '{}' UID {}: {} 回失敗したため再試行を終了します (メールは元のフォルダに残ります)。",
+                self.account.name, message.uid, entry.attempts
+            );
+            self.store.delete_retry(self.account, message.uid)?;
+        }
+        Ok(())
+    }
+
+    fn save_progress(&self, last_uid: u32) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        self.store
+            .save_progress(self.account, last_uid as i64, self.uid_validity)
+    }
+
+    fn outage_suspected(&self) -> bool {
+        self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+    }
+
+    fn report_abort(&self) {
+        eprintln!(
+            "アカウント '{}': 障害の可能性があるため処理を中断しました。残りは次回の実行で処理します。",
+            self.account.name
+        );
+    }
+
+    fn record_log(
+        &self,
+        message: &FetchedMessage,
+        answers: Option<&[ClassificationAnswer]>,
+        resolved: Option<&ResolvedCategory>,
+        status: &str,
+        error_message: Option<String>,
+    ) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        let matched_categories = answers.map(|a| serde_json::to_string(a).unwrap_or_default());
+        self.store.insert_log(
+            self.account,
+            &NewLogEntry {
+                message_uid: message.uid as i64,
+                message_id_header: message.message_id.clone(),
+                matched_categories,
+                resolved_category: resolved.map(|r| r.category_name.clone()),
+                moved_to_folder: resolved.map(|r| r.target_folder.clone()),
+                status: status.to_string(),
+                error_message,
+            },
         )?;
+        Ok(())
     }
+}
 
-    Ok(summary)
+/// メールの内容に関係なく、以降もすべて失敗するとわかっているエラーか。
+fn affects_every_message(error: &CoreError) -> bool {
+    matches!(error, CoreError::JevAuth | CoreError::JevRateLimited)
+}
+
+fn should_give_up(entry: &RetryEntry, now: i64) -> bool {
+    entry.attempts >= MAX_ATTEMPTS && now - entry.first_failed_at >= MIN_RETRY_PERIOD_SECS
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>) {
@@ -277,40 +415,15 @@ fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>) {
     }
 }
 
-fn record_log(
-    conn: &Connection,
-    account_id: i64,
-    message: &FetchedMessage,
-    answers: Option<&[ClassificationAnswer]>,
-    resolved: Option<&ResolvedCategory>,
-    status: &str,
-    error_message: Option<String>,
-) -> Result<()> {
-    let matched_categories = answers.map(|a| serde_json::to_string(a).unwrap_or_default());
-    mail_log::insert(
-        conn,
-        &NewLogEntry {
-            account_id,
-            message_uid: message.uid as i64,
-            message_id_header: message.message_id.clone(),
-            matched_categories,
-            resolved_category: resolved.map(|r| r.category_name.clone()),
-            moved_to_folder: resolved.map(|r| r.target_folder.clone()),
-            status: status.to_string(),
-            error_message,
-        },
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
-    use crate::error::CoreError;
-    use crate::imap_client::test_support::{connect_plain, spawn_fake_server};
-    use crate::jev_client::MockClassifier;
+    use crate::imap_client::test_support::{
+        connect_plain, spawn_fake_server, spawn_fake_server_with,
+    };
+    use crate::jev_client::{EmailState, MockClassifier};
     use crate::models::NewAccount;
+    use crate::store::SqliteStore;
 
     /// 常にエラーを返すテスト専用の分類器 (Jev 側の障害をシミュレートする)。
     struct ErroringClassifier;
@@ -324,10 +437,9 @@ mod tests {
         }
     }
 
-    fn seed_account(conn: &Connection, last_uid: i64) -> Account {
-        accounts::insert(
-            conn,
-            &NewAccount {
+    fn seed_account(store: &dyn Store, last_uid: i64) -> Account {
+        store
+            .insert_account(&NewAccount {
                 name: "test".to_string(),
                 imap_host: "imap.example.com".to_string(),
                 imap_port: 993,
@@ -335,14 +447,13 @@ mod tests {
                 username: "user@example.com".to_string(),
                 secret_ref: "unused-in-tests".to_string(),
                 source_folder: "INBOX".to_string(),
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         if last_uid != 0 {
-            let id = accounts::find_by_name(conn, "test").unwrap().unwrap().id;
-            accounts::update_last_uid(conn, id, last_uid, 0).unwrap();
+            let account = store.find_account("test").unwrap().unwrap();
+            store.save_progress(&account, last_uid, 0).unwrap();
         }
-        accounts::find_by_name(conn, "test").unwrap().unwrap()
+        store.find_account("test").unwrap().unwrap()
     }
 
     fn spam_category(threshold: f64) -> Category {
@@ -375,8 +486,8 @@ mod tests {
 
     #[test]
     fn moves_matching_message_and_records_log_and_advances_last_uid() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
 
         let addr = spawn_fake_server();
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
@@ -391,27 +502,27 @@ mod tests {
         let context = ctx(&categories, &questions, &classifier, false);
 
         let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(&store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
         assert_eq!(summary.moved, 1);
         assert_eq!(summary.skipped, 0);
         assert_eq!(summary.errors, 0);
 
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
+        let logs = store.list_recent_logs(Some(&account), 10).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].status, "moved");
         assert_eq!(logs[0].resolved_category.as_deref(), Some("spam"));
         assert_eq!(logs[0].moved_to_folder.as_deref(), Some("Junk"));
 
         // fake サーバーは常に UID 2 を返す。last_uid がそこまで進んでいること。
-        let updated = accounts::find_by_name(&conn, "test").unwrap().unwrap();
+        let updated = store.find_account("test").unwrap().unwrap();
         assert_eq!(updated.last_uid, 2);
     }
 
     #[test]
     fn skips_message_below_threshold_but_still_advances_last_uid() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
 
         let addr = spawn_fake_server();
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
@@ -426,23 +537,23 @@ mod tests {
         let context = ctx(&categories, &questions, &classifier, false);
 
         let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(&store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
         assert_eq!(summary.moved, 0);
         assert_eq!(summary.skipped, 1);
 
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
+        let logs = store.list_recent_logs(Some(&account), 10).unwrap();
         assert_eq!(logs[0].status, "skipped");
         assert!(logs[0].moved_to_folder.is_none());
 
-        let updated = accounts::find_by_name(&conn, "test").unwrap().unwrap();
+        let updated = store.find_account("test").unwrap().unwrap();
         assert_eq!(updated.last_uid, 2);
     }
 
     #[test]
     fn dry_run_does_not_write_log_or_advance_last_uid() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
 
         let addr = spawn_fake_server();
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
@@ -457,52 +568,219 @@ mod tests {
         let context = ctx(&categories, &questions, &classifier, true); // dry_run
 
         let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(&store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
         assert_eq!(summary.moved, 1);
-        assert!(mail_log::list_recent(&conn, Some(account.id), 10)
+        assert!(store
+            .list_recent_logs(Some(&account), 10)
             .unwrap()
             .is_empty());
 
-        let unchanged = accounts::find_by_name(&conn, "test").unwrap().unwrap();
+        let unchanged = store.find_account("test").unwrap().unwrap();
         assert_eq!(unchanged.last_uid, 0);
     }
 
-    #[test]
-    fn classify_error_is_logged_and_stops_before_advancing_past_it() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn, 0);
+    /// 本文に "poison" を含むメールだけ失敗する分類器。
+    struct PoisonClassifier;
+    impl EmailClassifier for PoisonClassifier {
+        fn classify(
+            &self,
+            state: &EmailState,
+            _questions: &[ClassificationQuestion],
+        ) -> Result<Vec<ClassificationAnswer>> {
+            if state.body.contains("poison") {
+                return Err(CoreError::Jev("HTTP 400".to_string()));
+            }
+            Ok(vec![ClassificationAnswer {
+                category_name: "spam".to_string(),
+                probability: 0.1,
+            }])
+        }
+    }
 
-        let addr = spawn_fake_server();
+    struct RateLimitedClassifier;
+    impl EmailClassifier for RateLimitedClassifier {
+        fn classify(
+            &self,
+            _state: &EmailState,
+            _questions: &[ClassificationQuestion],
+        ) -> Result<Vec<ClassificationAnswer>> {
+            Err(CoreError::JevRateLimited)
+        }
+    }
+
+    /// 現在の DB の状態から1回分の処理を行う (受信箱の内容は `inbox` で固定)。
+    fn run_once(
+        store: &dyn Store,
+        inbox: &[(u32, &str)],
+        classifier: &dyn EmailClassifier,
+    ) -> PipelineSummary {
+        let account = store.find_account("test").unwrap().unwrap();
+        let addr = spawn_fake_server_with(inbox);
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
         let mailbox = imap_conn.select("INBOX").unwrap();
-
         let categories = vec![spam_category(0.5)];
         let questions = build_questions(&categories);
-        let classifier = ErroringClassifier;
-        let context = ctx(&categories, &questions, &classifier, false);
+        let context = ctx(&categories, &questions, classifier, false);
+        process_selected_account(store, &mut imap_conn, mailbox, &account, &context).unwrap()
+    }
 
-        let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+    fn last_uid(store: &dyn Store) -> i64 {
+        let account = store.find_account("test").unwrap().unwrap();
+        account.last_uid
+    }
 
+    fn pending_uids(store: &dyn Store, account: &Account) -> Vec<u32> {
+        let pending = store.list_retries(account).unwrap();
+        pending.iter().map(|r| r.message_uid).collect()
+    }
+
+    #[test]
+    fn one_failing_message_does_not_block_the_rest() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        let inbox = [(2, "ok"), (3, "poison"), (4, "ok"), (5, "ok")];
+
+        let summary = run_once(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (3, 1));
+        assert_eq!(last_uid(&store), 5);
+        assert_eq!(pending_uids(&store, &account), vec![3]);
+
+        let logs = store.list_recent_logs(Some(&account), 10).unwrap();
+        let failed = logs.iter().find(|l| l.message_uid == 3).unwrap();
+        assert_eq!(failed.status, "error");
+        assert!(failed.error_message.is_some());
+
+        // 次回は失敗分だけを再試行し、処理済みのメールは分類し直さない。
+        let summary = run_once(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (0, 1));
+        assert_eq!(store.list_retries(&account).unwrap()[0].attempts, 2);
+    }
+
+    #[test]
+    fn retry_that_succeeds_is_removed_from_pending() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        run_once(&store, &[(2, "poison"), (3, "ok")], &PoisonClassifier);
+        assert_eq!(pending_uids(&store, &account), vec![2]);
+
+        let recovered = MockClassifier::new(vec![ClassificationAnswer {
+            category_name: "spam".to_string(),
+            probability: 0.9,
+        }]);
+        let summary = run_once(&store, &[(2, "poison"), (3, "ok")], &recovered);
+        assert_eq!((summary.moved, summary.errors), (1, 0));
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn retry_is_dropped_when_message_left_the_folder() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        run_once(&store, &[(2, "poison"), (3, "ok")], &PoisonClassifier);
+
+        let summary = run_once(&store, &[(3, "ok")], &PoisonClassifier);
+        assert_eq!(summary.errors, 0);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn long_outage_does_not_pile_up_pending_messages_and_recovers() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        let inbox: Vec<(u32, &str)> = (2..12).map(|uid| (uid, "ok")).collect();
+
+        // 3件連続の失敗で打ち切る。
+        assert_eq!(run_once(&store, &inbox, &ErroringClassifier).errors, 3);
+        assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+
+        // 障害が続く間は、再試行3件と新着1件を試すだけで先へ進まない。
+        for _ in 0..3 {
+            assert_eq!(run_once(&store, &inbox, &ErroringClassifier).errors, 4);
+            assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+            assert_eq!(last_uid(&store), 4);
+        }
+
+        // 復旧したら全件処理される。
+        let summary = run_once(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (10, 0));
+        assert_eq!(last_uid(&store), 11);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn new_mail_is_processed_even_when_three_pending_messages_keep_failing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        let mut inbox = vec![(2, "poison"), (3, "poison"), (4, "poison")];
+        run_once(&store, &inbox, &PoisonClassifier);
+
+        inbox.extend([(5, "ok"), (6, "ok")]);
+        let summary = run_once(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (2, 3));
+        assert_eq!(last_uid(&store), 6);
+        assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn rate_limit_stops_immediately_without_counting_as_failure() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+
+        let summary = run_once(&store, &[(2, "a"), (3, "b")], &RateLimitedClassifier);
         assert_eq!(summary.errors, 1);
-        assert_eq!(summary.moved, 0);
+        assert_eq!(last_uid(&store), 0);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
 
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
-        assert_eq!(logs[0].status, "error");
-        assert!(logs[0].error_message.is_some());
+    #[test]
+    fn gives_up_only_after_enough_attempts_and_time() {
+        let entry = |attempts| RetryEntry {
+            message_uid: 1,
+            attempts,
+            first_failed_at: 1_000,
+            last_error: String::new(),
+        };
+        let day_later = 1_000 + MIN_RETRY_PERIOD_SECS;
+        assert!(!should_give_up(&entry(MAX_ATTEMPTS), day_later - 1));
+        assert!(!should_give_up(&entry(MAX_ATTEMPTS - 1), day_later));
+        assert!(should_give_up(&entry(MAX_ATTEMPTS), day_later));
+    }
 
-        // エラーになったメールより先へは last_uid を進めない (次回再試行するため)。
-        let unchanged = accounts::find_by_name(&conn, "test").unwrap().unwrap();
-        assert_eq!(unchanged.last_uid, 0);
+    #[test]
+    fn exhausted_message_is_no_longer_retried() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 2);
+        for _ in 1..MAX_ATTEMPTS {
+            store.record_retry(&account, 2, "old", 0).unwrap();
+        }
+
+        let inbox = [(2, "poison")];
+        assert_eq!(run_once(&store, &inbox, &PoisonClassifier).errors, 1);
+        assert!(pending_uids(&store, &account).is_empty());
+        assert_eq!(run_once(&store, &inbox, &PoisonClassifier).errors, 0);
+    }
+
+    #[test]
+    fn uid_validity_change_discards_pending_retries() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store, 0);
+        // fake サーバーの UIDVALIDITY は 42。
+        store.save_progress(&account, 9, 41).unwrap();
+        store.record_retry(&account, 9, "old", 0).unwrap();
+
+        let summary = run_once(&store, &[(2, "ok")], &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (1, 0));
+        assert_eq!(last_uid(&store), 2);
+        assert!(pending_uids(&store, &account).is_empty());
     }
 
     #[test]
     fn already_processed_uid_is_not_refetched() {
-        let conn = db::open_in_memory().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
         // fake サーバーは常に UID 2 のメールを返すため、last_uid=2 (処理済み)
         // にしておけば、client 側の安全フィルタにより新規メール0件になる。
-        let account = seed_account(&conn, 2);
+        let account = seed_account(&store, 2);
 
         let addr = spawn_fake_server();
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
@@ -514,12 +792,13 @@ mod tests {
         let context = ctx(&categories, &questions, &classifier, false);
 
         let summary =
-            process_selected_account(&conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(&store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
         assert_eq!(summary.moved, 0);
         assert_eq!(summary.skipped, 0);
         assert_eq!(summary.errors, 0);
-        assert!(mail_log::list_recent(&conn, Some(account.id), 10)
+        assert!(store
+            .list_recent_logs(Some(&account), 10)
             .unwrap()
             .is_empty());
     }

@@ -11,11 +11,18 @@ struct Migration {
 /// 適用順に並んだマイグレーション一覧。新しいマイグレーションは末尾に追加すること。
 /// 一度リリースしたマイグレーションの `sql` は変更しない
 /// (変更が必要な場合は新しいバージョンとして追加する)。
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "init",
-    sql: include_str!("migrations/0001_init.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "message_retries",
+        sql: include_str!("migrations/0002_message_retries.sql"),
+    },
+];
 
 /// 未適用のマイグレーションを順番に適用する。既に適用済みのものはスキップする。
 pub fn apply_all(conn: &Connection) -> Result<()> {
@@ -75,7 +82,13 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         apply_all(&conn).unwrap();
 
-        for table in ["accounts", "categories", "settings", "classification_log"] {
+        for table in [
+            "accounts",
+            "categories",
+            "settings",
+            "classification_log",
+            "message_retries",
+        ] {
             let exists: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",

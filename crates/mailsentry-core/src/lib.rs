@@ -14,12 +14,16 @@ pub mod imap_client;
 pub mod jev_client;
 pub mod lock;
 pub mod log;
+pub mod mime;
 pub mod models;
 pub mod paths;
 pub mod pipeline;
+pub mod retries;
 pub mod secret;
 pub mod settings;
 pub mod sorting;
+pub mod store;
 
 pub use error::{CoreError, Result};
 pub use paths::MailSentryPaths;
+pub use store::{SqliteStore, Store};

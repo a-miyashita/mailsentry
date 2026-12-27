@@ -85,13 +85,27 @@
 | error_message | TEXT NULL | |
 | processed_at | TEXT | ISO8601 |
 
-## 6. インデックス方針
+## 6. `message_retries` — 再試行待ちのメール
+
+分類または移動に失敗したメール。成功するか、諦めるか、元のフォルダから
+なくなった時点で削除する。UIDVALIDITY が変化した場合はすべて破棄する。
+扱いの詳細は [03-classification-jev.md](03-classification-jev.md) #4。
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| account_id | INTEGER FK → accounts.id | 主キーの一部。アカウント削除時に連動して削除 |
+| message_uid | INTEGER | 主キーの一部 |
+| attempts | INTEGER | 失敗した回数 |
+| first_failed_at | INTEGER | 最初に失敗した時刻 (UNIX 時刻、秒) |
+| last_error | TEXT | 直近のエラー内容 |
+
+## 7. インデックス方針
 
 - `classification_log(account_id, processed_at)` に複合インデックス (ログ一覧表示用)
 - `accounts(enabled)`, `categories(enabled, priority)` に部分インデックスまたは
   通常インデックス
 
-## 7. ファイル権限
+## 8. ファイル権限
 
 - `~/.mailsentry` ディレクトリは作成時に Linux では `0700`、Windows では
   ユーザープロファイル配下の既定 ACL (他ユーザー非アクセス) に依存する。

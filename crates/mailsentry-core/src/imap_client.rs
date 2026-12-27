@@ -7,9 +7,8 @@
 //! 使えるとは限らないため、`COPY` + `\Deleted` フラグ付与 + `EXPUNGE` の
 //! 組み合わせで実装している (docs/specs/01-architecture.md #3)。
 //!
-//! ヘッダー・本文の文字コード変換 (RFC 2047 の `=?UTF-8?B?...?=` 等) は
-//! 簡易的な UTF-8 lossy 変換に留めている。正しいデコードは Phase 3
-//! (Jev へ渡すテキストの正規化) で対応する。
+//! 本文は受信したバイト列のまま保持する (文字コードが UTF-8 とは限らないため)。
+//! MIME・文字コードのデコードは [`crate::mime`] が担う。
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -18,6 +17,7 @@ use std::sync::Arc;
 use imap_proto::types::{Address, Envelope};
 
 use crate::error::{CoreError, Result};
+use crate::mime;
 
 /// IMAP 接続に必要な情報。パスワードは復号済みの平文で渡すこと
 /// (復号は呼び出し側が [`crate::secret::SecretBox`] で行う)。
@@ -50,10 +50,24 @@ pub struct FetchedMessage {
     pub message_id: Option<String>,
     pub subject: Option<String>,
     pub from: Option<String>,
-    /// ヘッダー部分 (`BODY.PEEK[HEADER]`)。
-    pub header: String,
-    /// 本文部分 (`BODY.PEEK[TEXT]`)。
-    pub body: String,
+    /// ヘッダー部分 (`BODY.PEEK[HEADER]`) の生データ。
+    pub header: Vec<u8>,
+    /// 本文部分 (`BODY.PEEK[TEXT]`) の生データ。
+    pub body: Vec<u8>,
+}
+
+impl FetchedMessage {
+    /// ヘッダーと本文を結合した、メール全体の生データを返す。
+    pub fn raw(&self) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(self.header.len() + self.body.len() + 2);
+        raw.extend_from_slice(&self.header);
+        // 通常 BODY[HEADER] は末尾の空行を含むが、含めないサーバーにも備える。
+        if !raw.ends_with(b"\r\n\r\n") && !raw.ends_with(b"\n\n") {
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(&self.body);
+        raw
+    }
 }
 
 /// TLS (rustls) 経由で IMAP サーバーに接続し、ログインする。
@@ -139,29 +153,46 @@ impl<T: Read + Write> ImapConnection<T> {
     /// (呼び出し前に [`Self::select`] していること)。`BODY.PEEK` を使うため
     /// `\Seen` フラグは変化しない。
     pub fn fetch_since_uid(&mut self, since_uid: u32) -> Result<Vec<FetchedMessage>> {
-        let range = format!("{}:*", since_uid.saturating_add(1));
+        let mut messages = self.fetch(&format!("{}:*", since_uid.saturating_add(1)))?;
+        // フォルダが空の場合など、サーバー実装によっては範囲外の応答が
+        // 返ることがあるため、念のため二重にフィルタする。
+        messages.retain(|m| m.uid > since_uid);
+        Ok(messages)
+    }
+
+    /// 選択中のフォルダから、指定した UID のメールを取得する。
+    /// 既に移動・削除されて存在しない UID は、結果に含まれない。
+    pub fn fetch_uids(&mut self, uids: &[u32]) -> Result<Vec<FetchedMessage>> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut messages = self.fetch(&set)?;
+        messages.retain(|m| uids.contains(&m.uid));
+        Ok(messages)
+    }
+
+    fn fetch(&mut self, uid_set: &str) -> Result<Vec<FetchedMessage>> {
         let fetches = self
             .session
-            .uid_fetch(&range, "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
+            .uid_fetch(uid_set, "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
             .map_err(|e| CoreError::Imap(e.to_string()))?;
 
         let mut messages = Vec::new();
         for fetch in fetches.iter() {
             let Some(uid) = fetch.uid else { continue };
-            // フォルダが空の場合など、サーバー実装によっては範囲外の応答が
-            // 返ることがあるため、念のため二重にフィルタする。
-            if uid <= since_uid {
-                continue;
-            }
-
             let envelope = fetch.envelope();
             messages.push(FetchedMessage {
                 uid,
                 message_id: envelope.and_then(envelope_message_id),
                 subject: envelope.and_then(envelope_subject),
                 from: envelope.and_then(envelope_from),
-                header: fetch.header().map(decode_lossy).unwrap_or_default(),
-                body: fetch.text().map(decode_lossy).unwrap_or_default(),
+                header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+                body: fetch.text().map(<[u8]>::to_vec).unwrap_or_default(),
             });
         }
         Ok(messages)
@@ -209,7 +240,7 @@ impl<T: Read + Write> ImapConnection<T> {
 }
 
 fn envelope_subject(envelope: &Envelope<'_>) -> Option<String> {
-    envelope.subject.map(decode_lossy)
+    envelope.subject.map(mime::decode_header_value)
 }
 
 fn envelope_message_id(envelope: &Envelope<'_>) -> Option<String> {
@@ -228,7 +259,7 @@ fn format_address(addr: &Address<'_>) -> String {
     let mailbox = addr.mailbox.map(decode_lossy).unwrap_or_default();
     let host = addr.host.map(decode_lossy).unwrap_or_default();
     let email = format!("{mailbox}@{host}");
-    match addr.name.map(decode_lossy) {
+    match addr.name.map(mime::decode_header_value) {
         Some(name) if !name.is_empty() => format!("{name} <{email}>"),
         _ => email,
     }
@@ -278,6 +309,16 @@ pub(crate) mod test_support {
     /// LOGIN / SELECT / LIST / UID FETCH / UID COPY / UID STORE / EXPUNGE /
     /// LOGOUT に対して、テストが必要とする範囲だけ応答する。
     pub(crate) fn spawn_fake_server() -> std::net::SocketAddr {
+        spawn_fake_server_with(&[(2, "This is the body.")])
+    }
+
+    /// 受信箱に指定した (UID, 本文) のメールがある fake サーバーを起動する。
+    /// COPY / EXPUNGE には成功を返すだけで、受信箱の内容は変化しない。
+    pub(crate) fn spawn_fake_server_with(inbox: &[(u32, &str)]) -> std::net::SocketAddr {
+        let inbox: Vec<(u32, String)> = inbox
+            .iter()
+            .map(|(uid, text)| (*uid, text.to_string()))
+            .collect();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -326,21 +367,10 @@ pub(crate) mod test_support {
                     }
                     write_line(&mut writer, &format!("{tag} OK LIST completed"));
                 } else if upper.starts_with("UID FETCH") {
-                    let body = "From: Alice <alice@example.com>\r\nSubject: hello\r\n";
-                    let text = "This is the body.";
-                    write_line(
-                        &mut writer,
-                        &format!(
-                            "* 1 FETCH (UID 2 ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \
-                             \"hello\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL \
-                             NIL NIL NIL NIL) BODY[HEADER] {{{}}}",
-                            body.len()
-                        ),
-                    );
-                    write_raw(&mut writer, body);
-                    write_line(&mut writer, &format!(" BODY[TEXT] {{{}}}", text.len()));
-                    write_raw(&mut writer, text);
-                    write_line(&mut writer, ")");
+                    let set = rest.split(' ').nth(2).unwrap_or("");
+                    for (uid, text) in select_uids(&inbox, set) {
+                        write_message(&mut writer, *uid, text);
+                    }
                     write_line(&mut writer, &format!("{tag} OK UID FETCH completed"));
                 } else if upper.starts_with("CREATE") {
                     write_line(&mut writer, &format!("{tag} OK CREATE completed"));
@@ -361,6 +391,42 @@ pub(crate) mod test_support {
         });
 
         addr
+    }
+
+    /// `UID FETCH` の対象を選ぶ。実サーバーと同じく、`n:*` は該当が無くても
+    /// 末尾の1通を返す (RFC 3501 #6.4.8)。
+    fn select_uids<'a>(inbox: &'a [(u32, String)], set: &str) -> Vec<&'a (u32, String)> {
+        match set.strip_suffix(":*") {
+            Some(from) => {
+                let from: u32 = from.parse().unwrap();
+                let last = inbox.last().map(|(uid, _)| *uid);
+                inbox
+                    .iter()
+                    .filter(|(uid, _)| *uid >= from || Some(*uid) == last)
+                    .collect()
+            }
+            None => {
+                let uids: Vec<u32> = set.split(',').map(|u| u.parse().unwrap()).collect();
+                inbox.iter().filter(|(uid, _)| uids.contains(uid)).collect()
+            }
+        }
+    }
+
+    fn write_message(writer: &mut impl Write, uid: u32, text: &str) {
+        let header = "From: Alice <alice@example.com>\r\nSubject: hello\r\n";
+        write_line(
+            writer,
+            &format!(
+                "* 1 FETCH (UID {uid} ENVELOPE (\"Mon, 1 Jan 2024 00:00:00 +0000\" \
+                 \"hello\" ((\"Alice\" NIL \"alice\" \"example.com\")) NIL NIL NIL \
+                 NIL NIL NIL NIL) BODY[HEADER] {{{}}}",
+                header.len()
+            ),
+        );
+        write_raw(writer, header);
+        write_line(writer, &format!(" BODY[TEXT] {{{}}}", text.len()));
+        write_raw(writer, text);
+        write_line(writer, ")");
     }
 
     fn write_line(writer: &mut impl Write, line: &str) {
@@ -388,7 +454,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_support::{connect_plain, spawn_fake_server};
+    use test_support::{connect_plain, spawn_fake_server, spawn_fake_server_with};
 
     fn connect(addr: std::net::SocketAddr) -> Result<ImapConnection<TcpStream>> {
         connect_plain(addr, "user@example.com", "hunter2")
@@ -422,8 +488,26 @@ mod tests {
         assert_eq!(msg.uid, 2);
         assert_eq!(msg.subject.as_deref(), Some("hello"));
         assert_eq!(msg.from.as_deref(), Some("Alice <alice@example.com>"));
-        assert!(msg.header.contains("Subject: hello"));
-        assert!(msg.body.contains("This is the body."));
+        assert_eq!(
+            msg.raw(),
+            b"From: Alice <alice@example.com>\r\nSubject: hello\r\n\r\nThis is the body."
+        );
+    }
+
+    #[test]
+    fn fetch_uids_returns_only_requested_and_existing_messages() {
+        let addr = spawn_fake_server_with(&[(2, "two"), (5, "five"), (9, "nine")]);
+        let mut conn = connect(addr).unwrap();
+        conn.select("INBOX").unwrap();
+
+        assert!(conn.fetch_uids(&[]).unwrap().is_empty());
+        let uids: Vec<u32> = conn
+            .fetch_uids(&[2, 7, 9])
+            .unwrap()
+            .iter()
+            .map(|m| m.uid)
+            .collect();
+        assert_eq!(uids, vec![2, 9]);
     }
 
     #[test]
