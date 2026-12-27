@@ -3,6 +3,7 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Account {
+    /// SQLite の行 ID。ID を持たない保存先では 0 (アカウントは名前で識別する)。
     pub id: i64,
     pub name: String,
     pub imap_host: String,
@@ -30,6 +31,7 @@ pub struct NewAccount {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Category {
+    /// SQLite の行 ID。ID を持たない保存先では 0 (カテゴリは名前で識別する)。
     pub id: i64,
     pub name: String,
     pub rule_type: String,
@@ -76,8 +78,7 @@ pub struct RetryEntry {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
-    pub id: i64,
-    pub account_id: i64,
+    pub account_name: String,
     pub message_uid: i64,
     pub message_id_header: Option<String>,
     pub matched_categories: Option<String>,

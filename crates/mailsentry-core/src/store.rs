@@ -1,7 +1,7 @@
 //! 設定・処理状態・ログの保存先の抽象化 (docs/adrs/0005-store-abstraction.md)。
 //!
-//! ローカル実行では [`SqliteStore`] を使う。Lambda 用の DynamoDB 実装は、
-//! この trait を実装する形で別途追加する。
+//! ローカル実行では [`SqliteStore`] を使う。`dynamodb` feature を有効にすると、
+//! DynamoDB に保存する `DynamoDbStore` も使える (docs/specs/08-dynamodb-store.md)。
 
 use std::path::Path;
 
@@ -20,7 +20,7 @@ use crate::{accounts, categories, db, log, retries, settings};
 /// アカウントに属するデータは、ID ではなく [`Account`] を受け取る。保存先に
 /// よってキーにする項目 (SQLite は ID、DynamoDB は名前) が異なるため。
 pub trait Store {
-    fn insert_account(&self, new: &NewAccount) -> Result<i64>;
+    fn insert_account(&self, new: &NewAccount) -> Result<()>;
     fn list_accounts(&self) -> Result<Vec<Account>>;
     /// 有効なアカウントを名前順で返す。
     fn list_enabled_accounts(&self) -> Result<Vec<Account>>;
@@ -29,6 +29,9 @@ pub trait Store {
     /// (該当するアカウントが無ければ `None`)。
     fn delete_account(&self, name: &str) -> Result<Option<usize>>;
     /// 処理済み UID の区間集合を返す。
+    ///
+    /// まだ一度も保存していない場合の扱いは保存先による。SQLite は空の集合を返し
+    /// (=全メールが未処理)、DynamoDB は `CoreError::ProgressNotInitialized` を返す。
     fn load_progress(&self, account: &Account) -> Result<ProcessedRanges>;
     /// 処理済み UID の区間集合と、それが有効な UIDVALIDITY を、不可分に置き換える。
     fn save_progress(
@@ -38,7 +41,7 @@ pub trait Store {
         uid_validity: i64,
     ) -> Result<()>;
 
-    fn insert_category(&self, new: &NewCategory) -> Result<i64>;
+    fn insert_category(&self, new: &NewCategory) -> Result<()>;
     fn list_categories(&self) -> Result<Vec<Category>>;
     /// 有効なカテゴリを優先順位 (昇順) で返す。
     fn list_enabled_categories(&self) -> Result<Vec<Category>>;
@@ -48,7 +51,7 @@ pub trait Store {
     /// 削除した件数を返す (該当が無ければ 0)。
     fn delete_category(&self, name: &str) -> Result<usize>;
     /// プリセットからカテゴリを作成する。同名があれば `CoreError::CategoryExists`。
-    fn add_preset(&self, preset: &Preset, overrides: &PresetOverrides) -> Result<i64>;
+    fn add_preset(&self, preset: &Preset, overrides: &PresetOverrides) -> Result<()>;
     /// プリセット由来のカテゴリの指示文を最新に更新する。利用者が編集したものは、
     /// `force` を指定しない限り変更しない。
     fn sync_presets(&self, force: bool) -> Result<Vec<SyncOutcome>>;
@@ -97,8 +100,9 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
-    fn insert_account(&self, new: &NewAccount) -> Result<i64> {
-        accounts::insert(&self.conn, new)
+    fn insert_account(&self, new: &NewAccount) -> Result<()> {
+        accounts::insert(&self.conn, new)?;
+        Ok(())
     }
 
     fn list_accounts(&self) -> Result<Vec<Account>> {
@@ -134,8 +138,9 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    fn insert_category(&self, new: &NewCategory) -> Result<i64> {
-        categories::insert(&self.conn, new)
+    fn insert_category(&self, new: &NewCategory) -> Result<()> {
+        categories::insert(&self.conn, new)?;
+        Ok(())
     }
 
     fn list_categories(&self) -> Result<Vec<Category>> {
@@ -158,8 +163,9 @@ impl Store for SqliteStore {
         categories::delete_by_name(&self.conn, name)
     }
 
-    fn add_preset(&self, preset: &Preset, overrides: &PresetOverrides) -> Result<i64> {
-        presets::add(&self.conn, preset, overrides)
+    fn add_preset(&self, preset: &Preset, overrides: &PresetOverrides) -> Result<()> {
+        presets::add(&self.conn, preset, overrides)?;
+        Ok(())
     }
 
     fn sync_presets(&self, force: bool) -> Result<Vec<SyncOutcome>> {
@@ -203,5 +209,16 @@ impl Store for SqliteStore {
 
     fn delete_all_retries(&self, account: &Account) -> Result<()> {
         retries::delete_all(&self.conn, account.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store_contract;
+
+    #[test]
+    fn sqlite_satisfies_store_contract() {
+        store_contract::check_all(|_| Box::new(SqliteStore::open_in_memory().unwrap()));
     }
 }

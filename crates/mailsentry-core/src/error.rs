@@ -61,6 +61,15 @@ pub enum CoreError {
     #[error("Jev API のレート制限に達しました")]
     JevRateLimited,
 
+    #[error("アカウント '{0}' は既に存在します")]
+    AccountExists(String),
+
+    #[error("DynamoDB エラー: {0}")]
+    DynamoDb(String),
+
+    #[error("アカウント '{0}' の処理状態が初期化されていません。受信箱の全メールを処理対象にしないよう、処理を中止しました (`mailsentry-cli account mark-processed` で初期化してください)")]
+    ProgressNotInitialized(String),
+
     #[error("プリセット '{0}' は存在しません (`category preset list` で一覧を確認できます)")]
     PresetNotFound(String),
 

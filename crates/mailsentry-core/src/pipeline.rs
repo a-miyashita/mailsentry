@@ -721,13 +721,7 @@ mod tests {
         dry_run: bool,
         classifier: &dyn EmailClassifier,
     ) -> (PipelineSummary, Vec<(i64, String)>) {
-        let max_id_before = store
-            .list_recent_logs(None, 100_000)
-            .unwrap()
-            .iter()
-            .map(|e| e.id)
-            .max()
-            .unwrap_or(0);
+        let logs_before = store.list_recent_logs(None, 100_000).unwrap().len();
 
         let account = reload(store);
         let addr = spawn_fake_server(inbox);
@@ -746,11 +740,12 @@ mod tests {
         let summary =
             process_selected_account(store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
-        let mut entries: Vec<(i64, String)> = store
-            .list_recent_logs(None, 100_000)
-            .unwrap()
+        // ログは新しい順に返るので、増えた分だけを先頭から取る。
+        let logs = store.list_recent_logs(None, 100_000).unwrap();
+        let added = logs.len() - logs_before;
+        let mut entries: Vec<(i64, String)> = logs
             .into_iter()
-            .filter(|e| e.id > max_id_before)
+            .take(added)
             .map(|e| (e.message_uid, e.status))
             .collect();
         entries.sort();

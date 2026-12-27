@@ -9,6 +9,8 @@
 pub mod accounts;
 pub mod categories;
 pub mod db;
+#[cfg(feature = "dynamodb")]
+pub mod dynamodb_store;
 pub mod error;
 pub mod imap_client;
 pub mod jev_client;
@@ -25,7 +27,11 @@ pub mod secret;
 pub mod settings;
 pub mod sorting;
 pub mod store;
+#[cfg(test)]
+mod store_contract;
 
+#[cfg(feature = "dynamodb")]
+pub use dynamodb_store::DynamoDbStore;
 pub use error::{CoreError, Result};
 pub use paths::MailSentryPaths;
 pub use store::{SqliteStore, Store};

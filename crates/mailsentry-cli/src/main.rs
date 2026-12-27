@@ -298,7 +298,7 @@ fn handle_account(
                     .context("パスワードの入力に失敗しました")?,
             };
             let secret_ref = secret_box.encrypt(&password)?;
-            let id = store.insert_account(&NewAccount {
+            store.insert_account(&NewAccount {
                 name: args.name.clone(),
                 imap_host: args.host,
                 imap_port: args.port,
@@ -307,7 +307,7 @@ fn handle_account(
                 secret_ref,
                 source_folder: args.source_folder,
             })?;
-            println!("アカウント '{}' を追加しました (id={id})", args.name);
+            println!("アカウント '{}' を追加しました", args.name);
         }
         AccountAction::List => {
             let list = store.list_accounts()?;
@@ -380,7 +380,7 @@ fn handle_account(
 fn handle_category(store: &dyn Store, action: CategoryAction) -> Result<()> {
     match action {
         CategoryAction::Add(args) => {
-            let id = store.insert_category(&NewCategory {
+            store.insert_category(&NewCategory {
                 name: args.name.clone(),
                 jev_instructions: Some(args.instructions),
                 target_folder: args.target_folder,
@@ -388,7 +388,7 @@ fn handle_category(store: &dyn Store, action: CategoryAction) -> Result<()> {
                 priority: args.priority,
                 create_folder_if_missing: true,
             })?;
-            println!("カテゴリ '{}' を追加しました (id={id})", args.name);
+            println!("カテゴリ '{}' を追加しました", args.name);
         }
         CategoryAction::List => {
             let list = store.list_categories()?;
@@ -679,9 +679,9 @@ fn handle_log(store: &dyn Store, args: LogArgs) -> Result<()> {
     }
     for e in entries {
         println!(
-            "[{}] account_id={} uid={} status={} category={:?} folder={:?}",
+            "[{}] account={} uid={} status={} category={:?} folder={:?}",
             e.processed_at,
-            e.account_id,
+            e.account_name,
             e.message_uid,
             e.status,
             e.resolved_category,
