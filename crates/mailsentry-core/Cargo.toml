@@ -12,6 +12,7 @@ base64.workspace = true
 home.workspace = true
 imap.workspace = true
 imap-proto.workspace = true
+mail-parser.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 reqwest.workspace = true

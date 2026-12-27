@@ -18,13 +18,11 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::imap_client::{self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo};
-use crate::jev_client::{
-    ClassificationAnswer, ClassificationQuestion, EmailClassifier, EmailState,
-};
+use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClassifier};
 use crate::models::{Account, Category, NewLogEntry};
 use crate::secret::SecretBox;
 use crate::sorting::{self, ResolvedCategory};
-use crate::{accounts, log as mail_log};
+use crate::{accounts, log as mail_log, mime};
 
 /// 1回の実行 (`run`) 全体の集計。
 #[derive(Debug, Default, Clone, Copy)]
@@ -160,10 +158,7 @@ pub(crate) fn process_selected_account<T: Read + Write>(
     let mut high_water_uid = since_uid;
 
     for message in &messages {
-        let state = EmailState {
-            headers: message.header.clone(),
-            body: message.body.clone(),
-        };
+        let state = mime::to_email_state(&message.raw());
 
         let answers = match ctx.classifier.classify(&state, ctx.questions) {
             Ok(answers) => answers,
@@ -309,7 +304,7 @@ mod tests {
     use crate::db;
     use crate::error::CoreError;
     use crate::imap_client::test_support::{connect_plain, spawn_fake_server};
-    use crate::jev_client::MockClassifier;
+    use crate::jev_client::{EmailState, MockClassifier};
     use crate::models::NewAccount;
 
     /// 常にエラーを返すテスト専用の分類器 (Jev 側の障害をシミュレートする)。

@@ -14,6 +14,7 @@ pub mod imap_client;
 pub mod jev_client;
 pub mod lock;
 pub mod log;
+pub mod mime;
 pub mod models;
 pub mod paths;
 pub mod pipeline;

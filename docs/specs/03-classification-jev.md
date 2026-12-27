@@ -35,6 +35,9 @@ pub trait EmailClassifier {
   アカウント ID ヘッダーも必要になる可能性がある)
 - モデル: `"jev-latest"` 等のモデル識別子
 - `state`: 対象メールのヘッダー (From/Subject/Date 等抜粋) + 本文。
+  MIME (base64 / quoted-printable / multipart) と文字コード (ISO-2022-JP /
+  Shift_JIS 等) は `mime` モジュールで必ずデコードしてから渡す。HTML のみの
+  メールはタグを除いてテキスト化し、添付ファイルは名前だけを渡す。
   32,000 トークンのコンテキストウィンドウに収まるよう、長大な本文は切り詰め/要約する。
 - `questions`: 有効な `categories` テーブルの各行を 1 つの `Noul` (二値確率) 質問に
   変換する。1 メールにつき Jev への呼び出しは 1 回 (質問はまとめて渡す想定)。

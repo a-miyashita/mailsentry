@@ -7,9 +7,8 @@
 //! 使えるとは限らないため、`COPY` + `\Deleted` フラグ付与 + `EXPUNGE` の
 //! 組み合わせで実装している (docs/specs/01-architecture.md #3)。
 //!
-//! ヘッダー・本文の文字コード変換 (RFC 2047 の `=?UTF-8?B?...?=` 等) は
-//! 簡易的な UTF-8 lossy 変換に留めている。正しいデコードは Phase 3
-//! (Jev へ渡すテキストの正規化) で対応する。
+//! 本文は受信したバイト列のまま保持する (文字コードが UTF-8 とは限らないため)。
+//! MIME・文字コードのデコードは [`crate::mime`] が担う。
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -18,6 +17,7 @@ use std::sync::Arc;
 use imap_proto::types::{Address, Envelope};
 
 use crate::error::{CoreError, Result};
+use crate::mime;
 
 /// IMAP 接続に必要な情報。パスワードは復号済みの平文で渡すこと
 /// (復号は呼び出し側が [`crate::secret::SecretBox`] で行う)。
@@ -50,10 +50,24 @@ pub struct FetchedMessage {
     pub message_id: Option<String>,
     pub subject: Option<String>,
     pub from: Option<String>,
-    /// ヘッダー部分 (`BODY.PEEK[HEADER]`)。
-    pub header: String,
-    /// 本文部分 (`BODY.PEEK[TEXT]`)。
-    pub body: String,
+    /// ヘッダー部分 (`BODY.PEEK[HEADER]`) の生データ。
+    pub header: Vec<u8>,
+    /// 本文部分 (`BODY.PEEK[TEXT]`) の生データ。
+    pub body: Vec<u8>,
+}
+
+impl FetchedMessage {
+    /// ヘッダーと本文を結合した、メール全体の生データを返す。
+    pub fn raw(&self) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(self.header.len() + self.body.len() + 2);
+        raw.extend_from_slice(&self.header);
+        // 通常 BODY[HEADER] は末尾の空行を含むが、含めないサーバーにも備える。
+        if !raw.ends_with(b"\r\n\r\n") && !raw.ends_with(b"\n\n") {
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(&self.body);
+        raw
+    }
 }
 
 /// TLS (rustls) 経由で IMAP サーバーに接続し、ログインする。
@@ -160,8 +174,8 @@ impl<T: Read + Write> ImapConnection<T> {
                 message_id: envelope.and_then(envelope_message_id),
                 subject: envelope.and_then(envelope_subject),
                 from: envelope.and_then(envelope_from),
-                header: fetch.header().map(decode_lossy).unwrap_or_default(),
-                body: fetch.text().map(decode_lossy).unwrap_or_default(),
+                header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+                body: fetch.text().map(<[u8]>::to_vec).unwrap_or_default(),
             });
         }
         Ok(messages)
@@ -209,7 +223,7 @@ impl<T: Read + Write> ImapConnection<T> {
 }
 
 fn envelope_subject(envelope: &Envelope<'_>) -> Option<String> {
-    envelope.subject.map(decode_lossy)
+    envelope.subject.map(mime::decode_header_value)
 }
 
 fn envelope_message_id(envelope: &Envelope<'_>) -> Option<String> {
@@ -228,7 +242,7 @@ fn format_address(addr: &Address<'_>) -> String {
     let mailbox = addr.mailbox.map(decode_lossy).unwrap_or_default();
     let host = addr.host.map(decode_lossy).unwrap_or_default();
     let email = format!("{mailbox}@{host}");
-    match addr.name.map(decode_lossy) {
+    match addr.name.map(mime::decode_header_value) {
         Some(name) if !name.is_empty() => format!("{name} <{email}>"),
         _ => email,
     }
@@ -422,8 +436,10 @@ mod tests {
         assert_eq!(msg.uid, 2);
         assert_eq!(msg.subject.as_deref(), Some("hello"));
         assert_eq!(msg.from.as_deref(), Some("Alice <alice@example.com>"));
-        assert!(msg.header.contains("Subject: hello"));
-        assert!(msg.body.contains("This is the body."));
+        assert_eq!(
+            msg.raw(),
+            b"From: Alice <alice@example.com>\r\nSubject: hello\r\n\r\nThis is the body."
+        );
     }
 
     #[test]
