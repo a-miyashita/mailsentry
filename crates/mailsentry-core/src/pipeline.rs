@@ -55,7 +55,9 @@ use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{CoreError, Result};
-use crate::imap_client::{self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo};
+use crate::imap_client::{
+    self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo, TlsStream,
+};
 use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClassifier};
 use crate::mime;
 use crate::models::{Account, Category, NewLogEntry, RetryEntry};
@@ -153,12 +155,11 @@ pub fn run(
     summary
 }
 
-fn process_account(
-    store: &dyn Store,
+/// IMAP サーバーへ接続し、アカウントの走査対象フォルダを選択する。
+fn open_source_folder(
     secret_box: &SecretBox,
     account: &Account,
-    ctx: &ClassificationContext<'_>,
-) -> Result<PipelineSummary> {
+) -> Result<(ImapConnection<TlsStream>, MailboxInfo)> {
     let password = secret_box.decrypt(&account.secret_ref)?;
     let imap_account = ImapAccount {
         host: account.imap_host.clone(),
@@ -169,7 +170,76 @@ fn process_account(
 
     let mut imap_conn = imap_client::connect(&imap_account)?;
     let mailbox = imap_conn.select(&account.source_folder)?;
+    Ok((imap_conn, mailbox))
+}
 
+/// [`mark_all_processed`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkProcessedSummary {
+    /// 新たに処理済みにした、未処理だったメールの件数。
+    pub marked: usize,
+    /// 取り消した再試行の件数。
+    pub cleared_retries: usize,
+}
+
+/// 走査対象フォルダに今あるメールを、分類せずにすべて処理済みにする。
+/// 以後の実行では、これより後に届いたメールだけが対象になる。
+///
+/// UID の一覧だけを取得し、本文は取得しない。Jev にも問い合わせない。
+pub fn mark_all_processed(
+    store: &dyn Store,
+    secret_box: &SecretBox,
+    account: &Account,
+) -> Result<MarkProcessedSummary> {
+    let (mut imap_conn, mailbox) = open_source_folder(secret_box, account)?;
+    let summary = mark_selected_processed(store, &mut imap_conn, mailbox, account)?;
+    imap_conn.logout()?;
+    Ok(summary)
+}
+
+fn mark_selected_processed<T: Read + Write>(
+    store: &dyn Store,
+    imap_conn: &mut ImapConnection<T>,
+    mailbox: MailboxInfo,
+    account: &Account,
+) -> Result<MarkProcessedSummary> {
+    // UIDVALIDITY が無いと、記録した UID がいつまで有効か判断できない。
+    if mailbox.uid_validity == 0 {
+        return Err(CoreError::Imap(
+            "サーバーが UIDVALIDITY を返さないため、処理済みとして記録できません".to_string(),
+        ));
+    }
+    let uid_validity = mailbox.uid_validity as i64;
+    let mut ranges = if account.uid_validity == uid_validity {
+        store.load_progress(account)?
+    } else {
+        ProcessedRanges::default()
+    };
+
+    let uids = imap_conn.list_uids_since(0)?;
+    let marked = uids.iter().filter(|&&uid| !ranges.contains(uid)).count();
+    if let Some(&max_uid) = uids.last() {
+        ranges.insert(1, max_uid);
+    }
+    store.save_progress(account, &ranges, uid_validity)?;
+
+    // 残しておくと、次回の実行で Jev に送られてしまう。
+    let cleared_retries = store.list_retries(account)?.len();
+    store.delete_all_retries(account)?;
+
+    Ok(MarkProcessedSummary {
+        marked,
+        cleared_retries,
+    })
+}
+
+fn process_account(
+    store: &dyn Store,
+    secret_box: &SecretBox,
+    account: &Account,
+    ctx: &ClassificationContext<'_>,
+) -> Result<PipelineSummary> {
+    let (mut imap_conn, mailbox) = open_source_folder(secret_box, account)?;
     let summary = process_selected_account(store, &mut imap_conn, mailbox, account, ctx)?;
 
     imap_conn.logout()?;
@@ -705,6 +775,79 @@ mod tests {
             .filter(|(_, status)| status == "moved")
             .map(|(uid, _)| *uid)
             .collect()
+    }
+
+    fn mark(store: &dyn Store, uids: &[u32], uid_validity: u32) -> Result<MarkProcessedSummary> {
+        let addr = spawn_fake_server(fake_messages(uids));
+        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
+        let mailbox = MailboxInfo {
+            uid_validity,
+            ..imap_conn.select("INBOX").unwrap()
+        };
+        mark_selected_processed(store, &mut imap_conn, mailbox, &reload(store))
+    }
+
+    #[test]
+    fn mark_processed_skips_existing_messages_and_later_runs_handle_only_new_ones() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
+
+        let summary = mark(&store, &[3, 7, 9], 42).unwrap();
+        assert_eq!((summary.marked, summary.cleared_retries), (3, 0));
+        assert_eq!(ranges(&store), vec![(1, 9)]);
+        assert_eq!(reload(&store).uid_validity, 42);
+        assert!(store.list_recent_logs(None, 10).unwrap().is_empty());
+
+        // 既存分は分類されず、後から届いた UID 12 だけが処理される。
+        let (_, entries) = run_once(&store, &[3, 7, 9, 12], None, false, &spam(0.9));
+        assert_eq!(entries, vec![(12, "moved".to_string())]);
+    }
+
+    #[test]
+    fn mark_processed_clears_retries_and_counts_only_unprocessed() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        // UID 5 は処理済みだが再試行待ち。
+        run_once(&store, &[5], None, false, &ErroringClassifier);
+        assert_eq!(store.list_retries(&account).unwrap().len(), 1);
+
+        let summary = mark(&store, &[5, 6], 42).unwrap();
+        assert_eq!((summary.marked, summary.cleared_retries), (1, 1));
+        assert!(store.list_retries(&account).unwrap().is_empty());
+
+        let (_, entries) = run_once(&store, &[5, 6], None, false, &spam(0.9));
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn mark_processed_discards_ranges_of_old_uid_validity() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let mut old = ProcessedRanges::default();
+        old.insert(1, 100);
+        store.save_progress(&account, &old, 41).unwrap();
+
+        assert_eq!(mark(&store, &[2, 4], 42).unwrap().marked, 2);
+        assert_eq!(ranges(&store), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn mark_processed_on_empty_folder_records_only_uid_validity() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
+
+        assert_eq!(mark(&store, &[], 42).unwrap().marked, 0);
+        assert!(ranges(&store).is_empty());
+        assert_eq!(reload(&store).uid_validity, 42);
+    }
+
+    #[test]
+    fn mark_processed_without_uid_validity_fails_and_saves_nothing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
+
+        assert!(mark(&store, &[1, 2], 0).is_err());
+        assert!(ranges(&store).is_empty());
     }
 
     #[test]

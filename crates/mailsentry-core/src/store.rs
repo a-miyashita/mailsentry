@@ -25,8 +25,9 @@ pub trait Store {
     /// 有効なアカウントを名前順で返す。
     fn list_enabled_accounts(&self) -> Result<Vec<Account>>;
     fn find_account(&self, name: &str) -> Result<Option<Account>>;
-    /// 削除した件数を返す (該当が無ければ 0)。
-    fn delete_account(&self, name: &str) -> Result<usize>;
+    /// アカウントを、処理状態・分類ログとともに削除する。削除したログの件数を返す
+    /// (該当するアカウントが無ければ `None`)。
+    fn delete_account(&self, name: &str) -> Result<Option<usize>>;
     /// 処理済み UID の区間集合を返す。
     fn load_progress(&self, account: &Account) -> Result<ProcessedRanges>;
     /// 処理済み UID の区間集合と、それが有効な UIDVALIDITY を、不可分に置き換える。
@@ -112,7 +113,7 @@ impl Store for SqliteStore {
         accounts::find_by_name(&self.conn, name)
     }
 
-    fn delete_account(&self, name: &str) -> Result<usize> {
+    fn delete_account(&self, name: &str) -> Result<Option<usize>> {
         accounts::delete_by_name(&self.conn, name)
     }
 

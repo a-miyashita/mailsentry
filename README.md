@@ -51,6 +51,9 @@ cargo run -p mailsentry-cli -- category list
 # IMAP 疎通確認 (TLS 接続・ログイン・フォルダ一覧取得)
 cargo run -p mailsentry-cli -- account test work
 
+# 今あるメールを分類せずに処理済みにする (以後に届くメールだけを対象にする場合)
+cargo run -p mailsentry-cli -- account mark-processed work
+
 # Jev 疎通確認 (サンプルメールを分類してみる)
 cargo run -p mailsentry-cli -- jev test
 

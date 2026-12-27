@@ -10,6 +10,7 @@ mailsentry-cli account add       # IMAP アカウント追加 (対話式でホ�
 mailsentry-cli account list
 mailsentry-cli account remove <name>
 mailsentry-cli account test <name>      # IMAP 接続確認のみ実行
+mailsentry-cli account mark-processed <name>   # 今あるメールを分類せずに処理済みにする
 
 mailsentry-cli category add             # カテゴリ追加 (名前/説明/しきい値/移動先フォルダ/優先順位)
 mailsentry-cli category list
@@ -77,6 +78,26 @@ mailsentry-cli log show [--account <name>] [--limit N]
   条件は [03-classification-jev.md](03-classification-jev.md) #4 を参照。
 - 実装の詳細・状態遷移は `mailsentry-core::pipeline` モジュールのコメントを
   参照。
+
+## 4.2. `account mark-processed` の挙動
+
+初回実行では、走査対象フォルダの全メールが Jev に送られる。既存のメールを
+振り分ける必要がなければ、先にこのコマンドを実行し、以後に届くメールだけを
+対象にする。
+
+- UID の一覧だけを取得し、処理済み区間 `[1, 最大 UID]` と UIDVALIDITY を記録する。
+  本文は取得せず、Jev にも送らない。メールの移動もしない。
+- 再試行待ちのメールも取り消す (残すと次回の実行で Jev に送られるため)。
+- サーバーが UIDVALIDITY を返さない場合は、何も記録せずエラーにする。
+- 取り消すコマンドはない。
+
+## 4.3. `account remove` の挙動
+
+アカウントとともに、処理済み区間・再試行待ち・分類ログ (`classification_log`) を
+削除し、削除したログの件数を表示する。
+
+`account mark-processed` と `account remove` は、振り分け処理と同じロックを取得する。
+振り分けの実行中はエラーになる。
 
 ## 5. 出力形式
 
