@@ -64,6 +64,17 @@ pub struct CategoryUpdate {
     pub create_folder_if_missing: Option<bool>,
 }
 
+/// 分類/移動に失敗し、次回以降の実行で再試行するメール。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryEntry {
+    pub message_uid: u32,
+    /// これまでに失敗した回数。
+    pub attempts: u32,
+    /// 最初に失敗した時刻 (UNIX 時刻、秒)。
+    pub first_failed_at: i64,
+    pub last_error: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogEntry {
     pub id: i64,

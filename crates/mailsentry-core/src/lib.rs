@@ -18,6 +18,7 @@ pub mod mime;
 pub mod models;
 pub mod paths;
 pub mod pipeline;
+pub mod retries;
 pub mod secret;
 pub mod settings;
 pub mod sorting;
