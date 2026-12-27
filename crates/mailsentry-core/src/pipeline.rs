@@ -52,7 +52,7 @@
 
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{CoreError, Result};
 use crate::imap_client::{
@@ -96,10 +96,27 @@ pub struct ClassificationContext<'a> {
     pub categories: &'a [Category],
     pub questions: &'a [ClassificationQuestion],
     pub classifier: &'a dyn EmailClassifier,
+    pub options: RunOptions,
+    /// [`Store::may_start_from_scratch`] の値。
+    pub may_start_from_scratch: bool,
+}
+
+/// 実行方法の指定。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunOptions {
     pub dry_run: bool,
     /// 指定時は、未処理メールのうち新しい方 (UID の大きい方) から
     /// この件数だけを対象にする。`None` なら未処理メール全件を昇順で処理する。
     pub limit: Option<usize>,
+    /// この時刻を過ぎたら、新しいメールの処理を始めずに終える (実行時間に制限が
+    /// ある環境用)。残りは次回の実行で処理する。
+    pub stop_at: Option<Instant>,
+}
+
+impl RunOptions {
+    fn time_is_up(&self) -> bool {
+        self.stop_at.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 /// 有効なカテゴリから Jev への質問リストを組み立てる
@@ -126,26 +143,30 @@ pub fn run(
     target_accounts: &[Account],
     categories: &[Category],
     classifier: &dyn EmailClassifier,
-    dry_run: bool,
-    limit: Option<usize>,
+    options: RunOptions,
 ) -> PipelineSummary {
     let questions = build_questions(categories);
     let ctx = ClassificationContext {
         categories,
         questions: &questions,
         classifier,
-        dry_run,
-        limit,
+        options,
+        may_start_from_scratch: store.may_start_from_scratch(),
     };
     let mut summary = PipelineSummary::default();
 
     for account in target_accounts {
+        if options.time_is_up() {
+            report_time_is_up(account);
+            continue;
+        }
         match process_account(store, secrets, account, &ctx) {
             Ok(account_summary) => summary.merge(account_summary),
             Err(e) => {
                 eprintln!(
-                    "アカウント '{}' の処理中にエラーが発生しました: {e}",
-                    account.name
+                    "アカウント '{}' の処理中にエラーが発生しました: {}",
+                    account.name,
+                    with_causes(&e)
                 );
                 summary.errors += 1;
             }
@@ -260,6 +281,13 @@ pub(crate) fn process_selected_account<T: Read + Write>(
     let uid_validity_changed =
         account.uid_validity != 0 && account.uid_validity != mailbox.uid_validity as i64;
     let ranges = if uid_validity_changed {
+        if !ctx.may_start_from_scratch {
+            return Err(CoreError::UidValidityChanged {
+                account: account.name.clone(),
+                old: account.uid_validity,
+                new: mailbox.uid_validity as i64,
+            });
+        }
         eprintln!(
             "アカウント '{}': UIDVALIDITY が変化しました ({} -> {})。最初から再走査します。",
             account.name, account.uid_validity, mailbox.uid_validity
@@ -280,7 +308,7 @@ pub(crate) fn process_selected_account<T: Read + Write>(
         consecutive_failures: 0,
     };
 
-    if uid_validity_changed && !ctx.dry_run {
+    if uid_validity_changed && !ctx.options.dry_run {
         store.delete_all_retries(account)?;
     }
     session.save_progress()?;
@@ -319,19 +347,19 @@ impl<T: Read + Write> AccountSession<'_, T> {
     fn retry_failed_messages(&mut self) -> Result<ControlFlow<()>> {
         let pending = self.store.list_retries(self.account)?;
         for uid in pending.iter().map(|r| r.message_uid) {
-            if self.outage_suspected() {
+            if self.outage_suspected() || self.ctx.options.time_is_up() {
                 break;
             }
             let Some(message) = self.imap_conn.fetch_message(uid)? else {
                 // ユーザーが移動・削除したメールは、再試行の必要がない。
-                if !self.ctx.dry_run {
+                if !self.ctx.options.dry_run {
                     self.store.delete_retry(self.account, uid)?;
                 }
                 continue;
             };
             match self.process_message(&message)? {
                 Outcome::Done => {
-                    if !self.ctx.dry_run {
+                    if !self.ctx.options.dry_run {
                         self.store.delete_retry(self.account, message.uid)?;
                     }
                 }
@@ -356,8 +384,8 @@ impl<T: Read + Write> AccountSession<'_, T> {
             .collect();
 
         // 処理対象と処理順を決める。
-        let newest_first = self.ctx.limit.is_some();
-        let selected: Vec<u32> = match self.ctx.limit {
+        let newest_first = self.ctx.options.limit.is_some();
+        let selected: Vec<u32> = match self.ctx.options.limit {
             Some(limit) => {
                 println!(
                     "アカウント '{}': 未処理 {} 件中、新しい方から {} 件を処理します。",
@@ -378,6 +406,10 @@ impl<T: Read + Write> AccountSession<'_, T> {
         };
 
         for (index, &uid) in selected.iter().enumerate() {
+            if self.ctx.options.time_is_up() {
+                report_time_is_up(self.account);
+                return Ok(());
+            }
             // 一覧取得から本文取得までの間に消えたメールは、処理済みとして扱う。
             let message = self.imap_conn.fetch_message(uid)?;
             if let Some(message) = &message {
@@ -416,7 +448,7 @@ impl<T: Read + Write> AccountSession<'_, T> {
         };
         let resolved = sorting::resolve_category(self.ctx.categories, &answers);
 
-        if self.ctx.dry_run {
+        if self.ctx.options.dry_run {
             print_dry_run(message.uid, resolved.as_ref(), &answers);
         } else if let Some(r) = &resolved {
             if let Err(e) = self.imap_conn.move_message(
@@ -463,7 +495,7 @@ impl<T: Read + Write> AccountSession<'_, T> {
 
     /// 失敗を再試行待ちに記録する。上限に達したメールは諦め、受信箱に残す。
     fn record_failure(&self, message: &FetchedMessage, error: &CoreError) -> Result<()> {
-        if self.ctx.dry_run {
+        if self.ctx.options.dry_run {
             return Ok(());
         }
         let now = unix_now();
@@ -481,7 +513,7 @@ impl<T: Read + Write> AccountSession<'_, T> {
     }
 
     fn save_progress(&self) -> Result<()> {
-        if self.ctx.dry_run {
+        if self.ctx.options.dry_run {
             return Ok(());
         }
         self.store
@@ -507,7 +539,7 @@ impl<T: Read + Write> AccountSession<'_, T> {
         status: &str,
         error_message: Option<String>,
     ) -> Result<()> {
-        if self.ctx.dry_run {
+        if self.ctx.options.dry_run {
             return Ok(());
         }
         let matched_categories = answers.map(|a| serde_json::to_string(a).unwrap_or_default());
@@ -557,6 +589,24 @@ fn completed_span(
         let highest_done = candidates[completed - 1];
         Some((floor_next, if all_done { max_uid } else { highest_done }))
     }
+}
+
+/// エラーの文言に、原因となったエラーの文言をつなげる。
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
+}
+
+fn report_time_is_up(account: &Account) {
+    println!(
+        "アカウント '{}': 実行時間の上限に近づいたため終了しました。残りは次回の実行で処理します。",
+        account.name
+    );
 }
 
 /// メールの内容に関係なく、以降もすべて失敗するとわかっているエラーか。
@@ -735,8 +785,12 @@ mod tests {
             categories: &categories,
             questions: &questions,
             classifier,
-            dry_run,
-            limit,
+            options: RunOptions {
+                dry_run,
+                limit,
+                stop_at: None,
+            },
+            may_start_from_scratch: true,
         };
         let summary =
             process_selected_account(store, &mut imap_conn, mailbox, &account, &context).unwrap();
@@ -869,8 +923,8 @@ mod tests {
             categories: &categories,
             questions: &build_questions(&categories),
             classifier: &spam(0.9),
-            dry_run: false,
-            limit: None,
+            options: RunOptions::default(),
+            may_start_from_scratch: true,
         };
         process_selected_account(&store, &mut imap_conn, mailbox, &reload(&store), &context)
             .unwrap();
@@ -1068,6 +1122,100 @@ mod tests {
         assert_eq!(summary.moved, 2);
         assert_eq!(ranges(&store), vec![(1, 6)]);
         assert_eq!(reload(&store).uid_validity, 42);
+    }
+
+    /// 実行方法を細かく指定して、処理を1回行う。
+    fn run_with(
+        store: &dyn Store,
+        uids: &[u32],
+        classifier: &dyn EmailClassifier,
+        options: RunOptions,
+        may_start_from_scratch: bool,
+    ) -> Result<PipelineSummary> {
+        let addr = spawn_fake_server(fake_messages(uids));
+        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
+        let mailbox = imap_conn.select("INBOX").unwrap();
+        let categories = vec![spam_category(0.5)];
+        let context = ClassificationContext {
+            categories: &categories,
+            questions: &build_questions(&categories),
+            classifier,
+            options,
+            may_start_from_scratch,
+        };
+        process_selected_account(store, &mut imap_conn, mailbox, &reload(store), &context)
+    }
+
+    #[test]
+    fn uid_validity_change_stops_when_starting_from_scratch_is_not_allowed() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let mut r = ProcessedRanges::default();
+        r.insert(1, 10);
+        store.save_progress(&account, &r, 99).unwrap(); // fake は 42 を返す
+        store.record_retry(&account, 3, "e", unix_now()).unwrap();
+
+        let run = || run_with(&store, &[5, 6], &spam(0.9), RunOptions::default(), false);
+        assert!(matches!(
+            run(),
+            Err(CoreError::UidValidityChanged {
+                old: 99,
+                new: 42,
+                ..
+            })
+        ));
+        // 何も処理せず、記録も変えない。
+        assert!(store.list_recent_logs(None, 10).unwrap().is_empty());
+        assert_eq!(ranges(&store), vec![(1, 10)]);
+        assert_eq!(reload(&store).uid_validity, 99);
+        assert_eq!(store.list_retries(&account).unwrap().len(), 1);
+
+        // 初期化すれば再開できる。
+        mark(&store, &[5, 6], 42).unwrap();
+        assert_eq!(run().unwrap().moved, 0);
+    }
+
+    /// 1通目の分類中に、制限時間 (`stop_at`) を過ぎる分類器。
+    struct SlowClassifier(Instant);
+    impl EmailClassifier for SlowClassifier {
+        fn classify(
+            &self,
+            state: &EmailState,
+            questions: &[ClassificationQuestion],
+        ) -> Result<Vec<ClassificationAnswer>> {
+            std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+            spam(0.9).classify(state, questions)
+        }
+    }
+
+    #[test]
+    fn stops_between_messages_when_time_is_up_and_resumes_next_time() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
+        let stop_at = Instant::now() + std::time::Duration::from_secs(1);
+        let options = RunOptions {
+            stop_at: Some(stop_at),
+            ..RunOptions::default()
+        };
+
+        let uids = [1, 2, 3];
+        let summary = run_with(&store, &uids, &SlowClassifier(stop_at), options, true).unwrap();
+        assert_eq!((summary.moved, summary.errors), (1, 0));
+        assert_eq!(ranges(&store), vec![(1, 1)]);
+
+        // 既に過ぎていれば、1通も処理しない。
+        let summary = run_with(&store, &uids, &spam(0.9), options, true).unwrap();
+        assert_eq!(summary.moved, 0);
+
+        let summary = run_with(&store, &uids, &spam(0.9), RunOptions::default(), true).unwrap();
+        assert_eq!(summary.moved, 2);
+        assert_eq!(ranges(&store), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn with_causes_includes_the_underlying_error() {
+        let error = CoreError::Io(std::io::Error::other("connection refused"));
+        assert_eq!(with_causes(&error), "I/O エラー: connection refused");
     }
 
     /// 本文に "poison" を含むメールだけ失敗する分類器。

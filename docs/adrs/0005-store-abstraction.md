@@ -4,7 +4,7 @@
 
 承認 (Accepted) — 2026-12-27
 
-`Store` trait と、SQLite・DynamoDB の各実装は導入済み。AWS Lambda での実行は未対応。
+`Store` trait と、SQLite・DynamoDB の各実装は導入済み。AWS Lambda 版の振り分けプログラムも導入済み。
 
 ## コンテキスト
 
@@ -38,3 +38,10 @@ DynamoDB 実装を使う。
     複数の環境で共有しにくいため。ローカル実行の保存方式は変えない。
   - 設定は `mailsentry-cli` で登録し、テーブルへの直接の書き込みは想定しない。
     項目の形式を内部仕様にとどめ、変更できるようにするため。
+- 2026-12-27: AWS Lambda 版の振り分けプログラム `mailsentry-lambda` を追加した
+  ([09-lambda.md](../specs/09-lambda.md))。
+  - DynamoDB を使う場合は、UIDVALIDITY が変化しても自動で最初からやり直さず、
+    エラーにして明示的な初期化を待つ。無人で動かすため、受信箱の全メールを意図せず
+    Jev に送ることを避ける。
+  - `cargo build --workspace` で AWS SDK をビルドしないよう、独立した crate とし、
+    `aws` feature が有効なときだけビルドする。

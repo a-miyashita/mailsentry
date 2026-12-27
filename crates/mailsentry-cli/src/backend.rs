@@ -10,6 +10,10 @@ use mailsentry_core::{lock, CoreError, MailSentryPaths, SecretResolver, SqliteSt
 #[cfg(feature = "aws")]
 use mailsentry_core::{DynamoDbStore, SsmSecrets};
 
+/// DynamoDB のロックの有効期間。異常終了で残っても、これを過ぎれば取得できる。
+#[cfg(feature = "aws")]
+const LOCK_LEASE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// 取得中のロック。破棄すると解放される。
 pub enum LockGuard<'a> {
     Local(#[allow(dead_code)] lock::LockGuard, PhantomData<&'a ()>),
@@ -91,7 +95,7 @@ impl Backend {
                 lock::acquire(&paths.lock_path()).map(|guard| LockGuard::Local(guard, PhantomData))
             }
             #[cfg(feature = "aws")]
-            Self::Aws { store, .. } => store.acquire_lock().map(LockGuard::Aws),
+            Self::Aws { store, .. } => store.acquire_lock(LOCK_LEASE).map(LockGuard::Aws),
         };
         match acquired {
             Err(CoreError::LockHeld) => {

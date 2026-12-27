@@ -8,6 +8,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::Result;
 
+/// Jev API キーへの参照を保存するキー。
+pub const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
+
 pub fn get(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(

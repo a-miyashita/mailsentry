@@ -46,7 +46,7 @@ jobs:
         with:
           components: clippy
       - name: Clippy
-        run: cargo clippy -p mailsentry-core -p mailsentry-cli --features aws --all-targets -- -D warnings
+        run: cargo clippy -p mailsentry-core -p mailsentry-cli -p mailsentry-lambda --features aws --all-targets -- -D warnings
       - name: Create a table for the CLI test
         run: >
           aws dynamodb create-table
@@ -56,4 +56,4 @@ jobs:
           --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S
           --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE
       - name: Test
-        run: cargo test -p mailsentry-core -p mailsentry-cli --features aws -- --include-ignored
+        run: cargo test -p mailsentry-core -p mailsentry-cli -p mailsentry-lambda --features aws -- --include-ignored

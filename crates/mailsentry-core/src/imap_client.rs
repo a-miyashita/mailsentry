@@ -11,13 +11,19 @@
 //! MIME・文字コードのデコードは [`crate::mime`] が担う。
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use imap_proto::types::{Address, Envelope};
 
 use crate::error::{CoreError, Result};
 use crate::mime;
+
+/// 接続の確立を待つ時間の上限 (アドレス1つあたり)。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// データが届かない (送れない) 状態を待つ時間の上限。
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// IMAP 接続に必要な情報。パスワードは復号済みの平文で渡すこと
 /// (復号は呼び出し側が [`crate::secret::SecretBox`] で行う)。
@@ -94,7 +100,7 @@ pub fn connect(account: &ImapAccount) -> Result<ImapConnection<TlsStream>> {
     let server_name = rustls::ServerName::try_from(account.host.as_str())
         .map_err(|_| CoreError::Tls(format!("不正なホスト名です: {}", account.host)))?;
 
-    let tcp = TcpStream::connect((account.host.as_str(), account.port))?;
+    let tcp = connect_tcp(&account.host, account.port)?;
     let tls_conn = rustls::ClientConnection::new(Arc::new(tls_config), server_name)
         .map_err(|source| CoreError::Tls(source.to_string()))?;
     let stream = rustls::StreamOwned::new(tls_conn, tcp);
@@ -109,6 +115,25 @@ pub fn connect(account: &ImapAccount) -> Result<ImapConnection<TlsStream>> {
         .map_err(|(source, _client)| CoreError::ImapLogin(source.to_string()))?;
 
     Ok(ImapConnection { session })
+}
+
+/// 応答しないサーバーを待ち続けないよう、時間制限を付けて接続する。
+fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let mut last_error = std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("ホスト '{host}' のアドレスが見つかりません"),
+    );
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                return Ok(tcp);
+            }
+            Err(e) => last_error = e,
+        }
+    }
+    Err(last_error.into())
 }
 
 impl<T: Read + Write> ImapConnection<T> {
@@ -513,6 +538,14 @@ mod tests {
         assert_eq!(mailbox.exists, 3);
 
         conn.logout().unwrap();
+    }
+
+    #[test]
+    fn connect_tcp_sets_timeouts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = connect_tcp("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        assert_eq!(tcp.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(tcp.write_timeout().unwrap(), Some(IO_TIMEOUT));
     }
 
     #[test]

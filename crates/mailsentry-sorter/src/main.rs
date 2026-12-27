@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use mailsentry_core::jev_client::JevClassifier;
+use mailsentry_core::pipeline::RunOptions;
 use mailsentry_core::secret::SecretBox;
+use mailsentry_core::settings::JEV_API_KEY_SETTING;
 use mailsentry_core::{lock, pipeline, CoreError, MailSentryPaths, SqliteStore, Store};
 
-const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
 /// sysexits.h の `EX_TEMPFAIL` (一時的に処理不可) 相当。
 const EXIT_LOCKED: i32 = 75;
 
@@ -89,8 +90,11 @@ fn main() -> Result<()> {
         &target_accounts,
         &sorted_categories,
         &classifier,
-        args.dry_run,
-        args.limit,
+        RunOptions {
+            dry_run: args.dry_run,
+            limit: args.limit,
+            stop_at: None,
+        },
     );
 
     println!(

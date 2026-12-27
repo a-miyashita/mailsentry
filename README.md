@@ -17,6 +17,8 @@ Cargo workspace として以下の crate に分割している ([ADR-0002](docs/
   IMAP/Jev クライアント・振り分けパイプライン)
 - `mailsentry-sorter` — 振り分けプログラム (スケジューラから起動されるバッチ)
 - `mailsentry-cli` — 設定プログラム (CUI)
+- `mailsentry-lambda` — 振り分けプログラムの AWS Lambda 版
+  ([`docs/specs/09-lambda.md`](docs/specs/09-lambda.md))
 
 設定は `~/.mailsentry/mailsentry.db` (SQLite, `rusqlite` の `bundled` feature
 で静的リンク) に保存する。
