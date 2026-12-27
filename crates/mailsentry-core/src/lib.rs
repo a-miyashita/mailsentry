@@ -9,7 +9,7 @@
 pub mod accounts;
 pub mod categories;
 pub mod db;
-#[cfg(feature = "dynamodb")]
+#[cfg(feature = "aws")]
 pub mod dynamodb_store;
 pub mod error;
 pub mod imap_client;
@@ -22,16 +22,22 @@ pub mod paths;
 pub mod pipeline;
 pub mod presets;
 pub mod processed;
+pub mod provision;
 pub mod retries;
 pub mod secret;
 pub mod settings;
 pub mod sorting;
+#[cfg(feature = "aws")]
+pub mod ssm_secrets;
 pub mod store;
 #[cfg(test)]
 mod store_contract;
 
-#[cfg(feature = "dynamodb")]
+#[cfg(feature = "aws")]
 pub use dynamodb_store::DynamoDbStore;
 pub use error::{CoreError, Result};
 pub use paths::MailSentryPaths;
+pub use secret::SecretResolver;
+#[cfg(feature = "aws")]
+pub use ssm_secrets::SsmSecrets;
 pub use store::{SqliteStore, Store};

@@ -10,7 +10,7 @@ pub struct Account {
     pub imap_port: u16,
     pub imap_use_tls: bool,
     pub username: String,
-    /// [`crate::secret::SecretBox`] で暗号化されたパスワード。
+    /// パスワードへの参照。[`crate::secret::SecretResolver`] で平文にする。
     pub secret_ref: String,
     pub source_folder: String,
     pub uid_validity: i64,
@@ -29,6 +29,15 @@ pub struct NewAccount {
     pub source_folder: String,
 }
 
+/// 登録済みアカウントの更新。どのメールボックスを指すか (ホスト・ユーザー名・
+/// フォルダ) は、記録済みの処理状態の意味が変わってしまうため変更できない。
+#[derive(Debug, Clone)]
+pub struct AccountUpdate {
+    pub imap_port: u16,
+    pub imap_use_tls: bool,
+    pub secret_ref: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Category {
     /// SQLite の行 ID。ID を持たない保存先では 0 (カテゴリは名前で識別する)。
@@ -41,6 +50,8 @@ pub struct Category {
     pub priority: i64,
     pub create_folder_if_missing: bool,
     pub enabled: bool,
+    /// 由来のプリセットの ID (自作したカテゴリは `None`)。
+    pub preset_id: Option<String>,
 }
 
 /// カテゴリ新規登録時の入力。`rule_type` は常に `jev_classification` で

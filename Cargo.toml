@@ -15,7 +15,7 @@ edition = "2021"
 rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "1"
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 # ローカルシークレット暗号化 (docs/adrs/0003-secret-storage.md)
 chacha20poly1305 = "0.10"
 base64 = "0.22"
@@ -44,8 +44,9 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# DynamoDB への保存 (docs/adrs/0005-store-abstraction.md)。`dynamodb` feature を
-# 有効にしたときだけ使う。
+# DynamoDB と SSM Parameter Store への対応 (docs/adrs/0005-store-abstraction.md)。
+# `aws` feature を有効にしたときだけ使う。
 aws-config = "1"
 aws-sdk-dynamodb = "1"
+aws-sdk-ssm = "1"
 tokio = { version = "1", features = ["rt", "time"] }

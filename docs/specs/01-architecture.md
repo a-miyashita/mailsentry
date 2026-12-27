@@ -24,11 +24,13 @@ mailsentry/
   `accounts`・`categories`・`settings` などのモジュールが担う) |
 | `store` | 保存先の抽象化 (`Store` trait) と SQLite 実装。sorter・cli・`pipeline` は
   これを通して読み書きする ([ADR-0005](../adrs/0005-store-abstraction.md)) |
-| `dynamodb_store` | `Store` の DynamoDB 実装。`dynamodb` feature が有効なときだけ含む
+| `dynamodb_store` | `Store` の DynamoDB 実装。`aws` feature が有効なときだけ含む
   ([08-dynamodb-store.md](08-dynamodb-store.md)) |
 | `mime` | メールの MIME・文字コードをデコードし、分類用テキストへ正規化する |
 | `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。方式は
   [ADR-0003](../adrs/0003-secret-storage.md) を参照 |
+| `ssm_secrets` | SSM Parameter Store からの認証情報の取得。`aws` feature が有効なときだけ含む |
+| `provision` | 同じ設定を何度登録しても同じ結果になるようにする操作 (`--upsert`) |
 | `imap_client` | IMAP 接続、フォルダ一覧取得、未処理メール取得、MOVE 操作 |
 | `jev_client` | Jev API 呼び出しの抽象化 (trait 化し、モック実装でテスト可能にする) |
 | `sorting` | 分類結果から振り分け先フォルダを決定するロジック (優先順位解決を含む) |

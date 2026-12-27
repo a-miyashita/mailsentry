@@ -91,7 +91,7 @@ pub fn delete_by_name(conn: &Connection, name: &str) -> Result<usize> {
 }
 
 const SELECT_COLUMNS: &str = "SELECT id, name, rule_type, jev_instructions, target_folder, \
-     threshold, priority, create_folder_if_missing, enabled";
+     threshold, priority, create_folder_if_missing, enabled, preset_id";
 
 fn row_to_category(row: &Row) -> rusqlite::Result<Category> {
     Ok(Category {
@@ -104,6 +104,7 @@ fn row_to_category(row: &Row) -> rusqlite::Result<Category> {
         priority: row.get(6)?,
         create_folder_if_missing: row.get(7)?,
         enabled: row.get(8)?,
+        preset_id: row.get(9)?,
     })
 }
 

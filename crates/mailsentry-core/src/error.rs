@@ -64,6 +64,12 @@ pub enum CoreError {
     #[error("アカウント '{0}' は既に存在します")]
     AccountExists(String),
 
+    #[error("アカウント '{0}' のホスト・ユーザー名・フォルダは変更できません (処理状態が引き継げないため)。`account remove` で削除してから登録し直してください")]
+    AccountMailboxChanged(String),
+
+    #[error("パラメータ '{name}' を SSM Parameter Store から取得できませんでした: {reason}")]
+    SsmParameter { name: String, reason: String },
+
     #[error("DynamoDB エラー: {0}")]
     DynamoDb(String),
 

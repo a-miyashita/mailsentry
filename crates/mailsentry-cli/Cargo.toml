@@ -13,3 +13,10 @@ mailsentry-core = { path = "../mailsentry-core" }
 anyhow.workspace = true
 clap.workspace = true
 rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# 設定・処理状態の保存先に DynamoDB を選べるようにする (docs/specs/08-dynamodb-store.md)。
+aws = ["mailsentry-core/aws"]

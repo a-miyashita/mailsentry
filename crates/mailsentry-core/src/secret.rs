@@ -24,6 +24,18 @@ use crate::paths;
 
 const NONCE_LEN: usize = 12;
 
+/// 保存されている参照 (`secret_ref` 等) から、平文のシークレットを得る。
+pub trait SecretResolver {
+    fn resolve(&self, secret_ref: &str) -> Result<String>;
+}
+
+/// 参照は、[`SecretBox::encrypt`] が返した暗号文そのもの。
+impl SecretResolver for SecretBox {
+    fn resolve(&self, secret_ref: &str) -> Result<String> {
+        self.decrypt(secret_ref)
+    }
+}
+
 /// 鍵ファイルを保持し、暗号化/復号を行う。
 pub struct SecretBox {
     cipher: ChaCha20Poly1305,

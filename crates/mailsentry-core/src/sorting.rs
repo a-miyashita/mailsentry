@@ -53,6 +53,7 @@ mod tests {
             priority,
             create_folder_if_missing: true,
             enabled: true,
+            preset_id: None,
         }
     }
 

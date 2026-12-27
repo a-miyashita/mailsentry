@@ -20,11 +20,13 @@ serde.workspace = true
 serde_json.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-dynamodb = { workspace = true, optional = true }
+aws-sdk-ssm = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [features]
-# DynamoDB 版の Store。既定では無効 (ローカル向けバイナリに AWS SDK を含めないため)。
-dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:tokio"]
+# DynamoDB と SSM Parameter Store への対応。既定では無効 (ローカル向けバイナリに
+# AWS SDK を含めないため)。
+aws = ["dep:aws-config", "dep:aws-sdk-dynamodb", "dep:aws-sdk-ssm", "dep:tokio"]
 
 [dev-dependencies]
 tempfile.workspace = true
