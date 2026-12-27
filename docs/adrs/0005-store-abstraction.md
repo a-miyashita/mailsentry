@@ -4,7 +4,7 @@
 
 承認 (Accepted) — 2026-12-27
 
-`Store` trait と SQLite 実装は導入済み。DynamoDB 実装は未実装。
+`Store` trait と、SQLite・DynamoDB の各実装は導入済み。AWS Lambda での実行は未対応。
 
 ## コンテキスト
 
@@ -27,4 +27,8 @@ DynamoDB 実装を使う。
 
 ## Amendments
 
-(なし)
+- 2026-12-27: DynamoDB 実装を追加した ([08-dynamodb-store.md](../specs/08-dynamodb-store.md))。
+  - Cargo の `dynamodb` feature で分け、既定のビルドには AWS SDK を含めない。
+  - AWS SDK は非同期だが、`Store` は同期のままとする。IMAP と Jev の処理が同期で
+    あり、全体を非同期にする利点が小さいため。`DynamoDbStore` が専用のランタイムを
+    内部に持つ。

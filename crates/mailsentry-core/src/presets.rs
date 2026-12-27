@@ -54,32 +54,34 @@ pub struct PresetOverrides {
     pub priority: Option<i64>,
 }
 
+/// プリセットの既定値に `overrides` を適用した、カテゴリの登録内容を返す。
+pub fn to_new_category(preset: &Preset, overrides: &PresetOverrides) -> NewCategory {
+    NewCategory {
+        name: overrides
+            .name
+            .clone()
+            .unwrap_or_else(|| preset.id.to_string()),
+        jev_instructions: Some(preset.instructions.to_string()),
+        target_folder: overrides
+            .target_folder
+            .clone()
+            .unwrap_or_else(|| preset.default_target_folder.to_string()),
+        threshold: overrides.threshold.unwrap_or(preset.default_threshold),
+        priority: overrides.priority.unwrap_or(preset.default_priority),
+        create_folder_if_missing: true,
+    }
+}
+
 /// プリセットから新しいカテゴリを作成し、カテゴリ ID を返す。
 /// 同名のカテゴリが既にある場合は `CoreError::CategoryExists`。
 pub fn add(conn: &Connection, preset: &Preset, overrides: &PresetOverrides) -> Result<i64> {
-    let name = overrides
-        .name
-        .clone()
-        .unwrap_or_else(|| preset.id.to_string());
-    if categories::find_by_name(conn, &name)?.is_some() {
-        return Err(CoreError::CategoryExists(name));
+    let new = to_new_category(preset, overrides);
+    if categories::find_by_name(conn, &new.name)?.is_some() {
+        return Err(CoreError::CategoryExists(new.name));
     }
 
     let tx = conn.unchecked_transaction()?;
-    let id = categories::insert(
-        &tx,
-        &NewCategory {
-            name,
-            jev_instructions: Some(preset.instructions.to_string()),
-            target_folder: overrides
-                .target_folder
-                .clone()
-                .unwrap_or_else(|| preset.default_target_folder.to_string()),
-            threshold: overrides.threshold.unwrap_or(preset.default_threshold),
-            priority: overrides.priority.unwrap_or(preset.default_priority),
-            create_folder_if_missing: true,
-        },
-    )?;
+    let id = categories::insert(&tx, &new)?;
     tx.execute(
         "UPDATE categories SET preset_id = ?1, preset_instructions = ?2 WHERE id = ?3",
         params![preset.id, preset.instructions, id],
@@ -107,6 +109,30 @@ pub struct SyncOutcome {
     pub status: SyncStatus,
 }
 
+/// プリセット由来のカテゴリに対して、[`sync`] が行うべきことを判定する。
+/// `Updated` なら、呼び出し側で指示文を更新すること。
+///
+/// - `current`: 現在の指示文
+/// - `applied`: 最後に適用したプリセットの指示文
+pub fn sync_status(
+    preset_id: &str,
+    current: Option<&str>,
+    applied: Option<&str>,
+    force: bool,
+) -> SyncStatus {
+    let Some(preset) = find(preset_id) else {
+        return SyncStatus::SkippedUnknownPreset;
+    };
+    let latest = Some(preset.instructions);
+    if current == latest && applied == latest {
+        SyncStatus::UpToDate
+    } else if force || current == applied {
+        SyncStatus::Updated
+    } else {
+        SyncStatus::SkippedCustomized
+    }
+}
+
 /// プリセット由来のカテゴリの指示文を、同梱の最新の文面へ追従させる。
 ///
 /// 現在の指示文が「最後に適用したプリセットの文面」と一致するカテゴリ
@@ -132,28 +158,17 @@ pub fn sync(conn: &Connection, force: bool) -> Result<Vec<SyncOutcome>> {
 
     let mut outcomes = Vec::with_capacity(rows.len());
     for (id, category_name, preset_id, current, applied) in rows {
-        let status = match find(&preset_id) {
-            None => SyncStatus::SkippedUnknownPreset,
-            Some(preset) => {
-                if current.as_deref() == Some(preset.instructions)
-                    && applied.as_deref() == Some(preset.instructions)
-                {
-                    SyncStatus::UpToDate
-                } else if force || current == applied {
-                    conn.execute(
-                        "UPDATE categories SET
-                            jev_instructions = ?1,
-                            preset_instructions = ?1,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                         WHERE id = ?2",
-                        params![preset.instructions, id],
-                    )?;
-                    SyncStatus::Updated
-                } else {
-                    SyncStatus::SkippedCustomized
-                }
-            }
-        };
+        let status = sync_status(&preset_id, current.as_deref(), applied.as_deref(), force);
+        if let (SyncStatus::Updated, Some(preset)) = (&status, find(&preset_id)) {
+            conn.execute(
+                "UPDATE categories SET
+                    jev_instructions = ?1,
+                    preset_instructions = ?1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?2",
+                params![preset.instructions, id],
+            )?;
+        }
         outcomes.push(SyncOutcome {
             category_name,
             preset_id,

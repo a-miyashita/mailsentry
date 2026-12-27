@@ -232,7 +232,7 @@ mod tests {
         assert!(find_by_name(&conn, "personal").unwrap().is_none());
         let logs = log::list_recent(&conn, None, 10).unwrap();
         assert_eq!(logs.len(), 2);
-        assert!(logs.iter().all(|l| l.account_id == work));
+        assert!(logs.iter().all(|l| l.account_name == "work"));
         assert_eq!(
             processed::load(&conn, personal).unwrap(),
             ProcessedRanges::default()

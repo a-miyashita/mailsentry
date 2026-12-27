@@ -44,3 +44,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# DynamoDB への保存 (docs/adrs/0005-store-abstraction.md)。`dynamodb` feature を
+# 有効にしたときだけ使う。
+aws-config = "1"
+aws-sdk-dynamodb = "1"
+tokio = { version = "1", features = ["rt", "time"] }

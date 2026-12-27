@@ -31,14 +31,16 @@ pub fn list_recent(
     account_id: Option<i64>,
     limit: i64,
 ) -> Result<Vec<LogEntry>> {
-    const COLUMNS: &str = "id, account_id, message_uid, message_id_header, matched_categories, \
-         resolved_category, moved_to_folder, status, error_message, processed_at";
+    const SELECT: &str = "SELECT a.name, l.message_uid, l.message_id_header, \
+         l.matched_categories, l.resolved_category, l.moved_to_folder, l.status, \
+         l.error_message, l.processed_at \
+         FROM classification_log l JOIN accounts a ON a.id = l.account_id";
 
     let rows = match account_id {
         Some(id) => {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM classification_log \
-                 WHERE account_id = ?1 ORDER BY processed_at DESC, id DESC LIMIT ?2"
+                "{SELECT} WHERE l.account_id = ?1 \
+                 ORDER BY l.processed_at DESC, l.id DESC LIMIT ?2"
             ))?;
             let mapped = stmt
                 .query_map(params![id, limit], row_to_log_entry)?
@@ -47,8 +49,7 @@ pub fn list_recent(
         }
         None => {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM classification_log \
-                 ORDER BY processed_at DESC, id DESC LIMIT ?1"
+                "{SELECT} ORDER BY l.processed_at DESC, l.id DESC LIMIT ?1"
             ))?;
             let mapped = stmt
                 .query_map(params![limit], row_to_log_entry)?
@@ -69,16 +70,15 @@ pub fn delete_all(conn: &Connection, account_id: i64) -> Result<usize> {
 
 fn row_to_log_entry(row: &Row) -> rusqlite::Result<LogEntry> {
     Ok(LogEntry {
-        id: row.get(0)?,
-        account_id: row.get(1)?,
-        message_uid: row.get(2)?,
-        message_id_header: row.get(3)?,
-        matched_categories: row.get(4)?,
-        resolved_category: row.get(5)?,
-        moved_to_folder: row.get(6)?,
-        status: row.get(7)?,
-        error_message: row.get(8)?,
-        processed_at: row.get(9)?,
+        account_name: row.get(0)?,
+        message_uid: row.get(1)?,
+        message_id_header: row.get(2)?,
+        matched_categories: row.get(3)?,
+        resolved_category: row.get(4)?,
+        moved_to_folder: row.get(5)?,
+        status: row.get(6)?,
+        error_message: row.get(7)?,
+        processed_at: row.get(8)?,
     })
 }
 
@@ -142,7 +142,7 @@ mod tests {
 
         let entries = list_recent(&conn, Some(a), 10).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].account_id, a);
+        assert_eq!(entries[0].account_name, "a");
     }
 
     #[test]

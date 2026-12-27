@@ -24,6 +24,8 @@ mailsentry/
   `accounts`・`categories`・`settings` などのモジュールが担う) |
 | `store` | 保存先の抽象化 (`Store` trait) と SQLite 実装。sorter・cli・`pipeline` は
   これを通して読み書きする ([ADR-0005](../adrs/0005-store-abstraction.md)) |
+| `dynamodb_store` | `Store` の DynamoDB 実装。`dynamodb` feature が有効なときだけ含む
+  ([08-dynamodb-store.md](08-dynamodb-store.md)) |
 | `mime` | メールの MIME・文字コードをデコードし、分類用テキストへ正規化する |
 | `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。方式は
   [ADR-0003](../adrs/0003-secret-storage.md) を参照 |
