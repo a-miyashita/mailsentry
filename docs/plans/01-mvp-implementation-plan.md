@@ -37,7 +37,7 @@ migrations/paths/secret 各モジュール) が通過、`cargo fmt`/`cargo clipp
 
 - [x] TLS 接続 (`rustls` + `rustls-native-certs`)、ログイン、フォルダ一覧取得
   (`mailsentry-core::imap_client`)
-- [x] 未処理メール取得 (当初は `fetch_since_uid`、現在は UID 一覧 `list_uids_since` + 本文 `fetch_messages` の2段階。UID ベース。`BODY.PEEK` を使い
+- [x] 未処理メール取得 (当初は `fetch_since_uid`、現在は UID 一覧 `list_uids_since` + 本文 `fetch_message` の2段階。UID ベース。`BODY.PEEK` を使い
   `\Seen` を変化させない)。UIDVALIDITY 自体は `select()` の戻り値
   (`MailboxInfo::uid_validity`) で取得できるようにしたが、変化時に
   `last_uid` をリセットする判断ロジックは Phase 4 (sorter 側のポリシー) で実装

@@ -15,7 +15,8 @@
 //!    含まれない UID を「候補」とする。
 //! 3. `--limit` なしなら候補を昇順に全件、`--limit N` ありなら候補のうち
 //!    **UID の大きい方 (新しい方) から N 件** を、その順 (降順) で処理対象に選ぶ。
-//! 4. 選んだ分の本文だけを取得し、分類・振り分け・ログ記録を順に行う。
+//! 4. 選んだメールを1通ずつ、本文の取得・分類・振り分け・ログ記録の順に処理する
+//!    (本文をまとめて読み込むと、件数に比例してメモリを使うため)。
 //!    1通終えるごとに処理済み区間を保存する (途中で強制終了しても処理済み分を
 //!    失わない)。dry-run では何も保存しない。
 //!
@@ -49,7 +50,6 @@
 //!   再試行の時点で既にこの状態なら、新着は1通だけ試し、それも失敗すれば
 //!   記録せずに終える (障害が長引いても再試行待ちを増やさないため)。
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -318,24 +318,18 @@ impl<T: Read + Write> AccountSession<'_, T> {
     /// `Break` は、新着も処理せずこのアカウントを打ち切るべきことを表す。
     fn retry_failed_messages(&mut self) -> Result<ControlFlow<()>> {
         let pending = self.store.list_retries(self.account)?;
-        let uids: Vec<u32> = pending.iter().map(|r| r.message_uid).collect();
-        let mut messages = self.imap_conn.fetch_messages(&uids)?;
-        messages.sort_by_key(|m| m.uid);
-
-        // ユーザーが移動・削除したメールは、再試行の必要がない。
-        if !self.ctx.dry_run {
-            for uid in uids {
-                if !messages.iter().any(|m| m.uid == uid) {
-                    self.store.delete_retry(self.account, uid)?;
-                }
-            }
-        }
-
-        for message in &messages {
+        for uid in pending.iter().map(|r| r.message_uid) {
             if self.outage_suspected() {
                 break;
             }
-            match self.process_message(message)? {
+            let Some(message) = self.imap_conn.fetch_message(uid)? else {
+                // ユーザーが移動・削除したメールは、再試行の必要がない。
+                if !self.ctx.dry_run {
+                    self.store.delete_retry(self.account, uid)?;
+                }
+                continue;
+            };
+            match self.process_message(&message)? {
                 Outcome::Done => {
                     if !self.ctx.dry_run {
                         self.store.delete_retry(self.account, message.uid)?;
@@ -345,7 +339,7 @@ impl<T: Read + Write> AccountSession<'_, T> {
                     self.report_abort();
                     return Ok(ControlFlow::Break(()));
                 }
-                Outcome::Failed(e) => self.record_failure(message, &e)?,
+                Outcome::Failed(e) => self.record_failure(&message, &e)?,
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -383,16 +377,9 @@ impl<T: Read + Write> AccountSession<'_, T> {
             }
         };
 
-        let mut fetched: HashMap<u32, FetchedMessage> = self
-            .imap_conn
-            .fetch_messages(&selected)?
-            .into_iter()
-            .map(|m| (m.uid, m))
-            .collect();
-
-        for (index, uid) in selected.iter().enumerate() {
+        for (index, &uid) in selected.iter().enumerate() {
             // 一覧取得から本文取得までの間に消えたメールは、処理済みとして扱う。
-            let message = fetched.remove(uid);
+            let message = self.imap_conn.fetch_message(uid)?;
             if let Some(message) = &message {
                 let probing = self.outage_suspected();
                 if let Outcome::Failed(e) = self.process_message(message)? {
@@ -615,7 +602,9 @@ fn format_answers(answers: &[ClassificationAnswer]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imap_client::test_support::{connect_plain, spawn_fake_server, FakeMessage};
+    use crate::imap_client::test_support::{
+        connect_plain, spawn_fake_server, spawn_recording_server, FakeMessage,
+    };
     use crate::jev_client::{EmailState, MockClassifier};
     use crate::models::NewAccount;
     use crate::store::SqliteStore;
@@ -865,6 +854,49 @@ mod tests {
 
         assert_eq!(ranges(&store), vec![(1, 2)]);
         assert_eq!(reload(&store).uid_validity, 42, "UIDVALIDITY も記録される");
+    }
+
+    #[test]
+    fn each_message_is_fetched_only_after_the_previous_one_is_done() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        store.record_retry(&account, 2, "e", unix_now()).unwrap();
+        let mut done = ProcessedRanges::default();
+        done.insert(1, 2);
+        store.save_progress(&account, &done, 42).unwrap();
+
+        let (addr, commands) = spawn_recording_server(fake_messages(&[2, 5, 8]));
+        let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
+        let mailbox = imap_conn.select("INBOX").unwrap();
+        let categories = vec![spam_category(0.5)];
+        let context = ClassificationContext {
+            categories: &categories,
+            questions: &build_questions(&categories),
+            classifier: &spam(0.9),
+            dry_run: false,
+            limit: None,
+        };
+        process_selected_account(&store, &mut imap_conn, mailbox, &reload(&store), &context)
+            .unwrap();
+
+        let steps: Vec<String> = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("UID FETCH") || c.starts_with("UID COPY"))
+            .map(|c| {
+                c.split_whitespace()
+                    .skip(1)
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        // 再試行 (UID 2) も新着 (UID 5, 8) も、取得と移動が1通ずつ交互に進む。
+        assert_eq!(
+            steps,
+            ["FETCH 2", "COPY 2", "FETCH 5", "COPY 5", "FETCH 8", "COPY 8"]
+        );
     }
 
     #[test]
