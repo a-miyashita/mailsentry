@@ -32,10 +32,14 @@ Lambda 関数などの AWS リソースは、MailSentry では作成しない。
 実行ロールには、[08-dynamodb-store.md](08-dynamodb-store.md) #1 の DynamoDB・SSM・KMS の
 権限と、CloudWatch Logs への書き込み権限が必要。
 
-## 3. ビルド
+## 3. 入手とビルド
 
-[cargo-lambda](https://www.cargo-lambda.info/) を使う。`target/lambda/mailsentry-lambda/`
-に `bootstrap.zip` ができる。
+リリースの `mailsentry-lambda-arm64.zip` を、関数のコードに指定する (アーキテクチャは
+`arm64`)。自動で配置する場合は、バージョンと SHA-256 を固定するとよい。
+
+自分でビルドする場合は、Zig と [cargo-lambda](https://www.cargo-lambda.info/) を使う
+(Zig 0.17.1 と cargo-lambda 1.9.2 で確認)。`target/lambda/mailsentry-lambda/` に
+`bootstrap.zip` ができる。
 
 ```sh
 cargo lambda build --release --arm64 --output-format zip -p mailsentry-lambda --features aws

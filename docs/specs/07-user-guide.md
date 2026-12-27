@@ -7,8 +7,8 @@
 
 ## 1. 入手・配置
 
-`.github/workflows/release.yml` が生成する `mailsentry-linux-x86_64.tar.gz`
-(Linux) または `mailsentry-windows-x86_64.zip` (Windows) を展開し、
+GitHub Releases にある `mailsentry-linux-x86_64.tar.gz` (Linux) または
+`mailsentry-windows-x86_64.zip` (Windows) を展開し、
 `mailsentry-cli` と `mailsentry-sorter` を同じフォルダに置く
 (`schedule install` が `mailsentry-cli` と同じフォルダから
 `mailsentry-sorter` を自動的に探すため)。

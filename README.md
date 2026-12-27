@@ -35,8 +35,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 `cargo build --release --workspace` でビルドしたバイナリは、Linux では
 `libc`/`libm`/`libgcc_s` 以外の動的ライブラリに依存しない (`ldd` で確認済み。
 SQLite・TLS とも静的リンク、[ADR-0001](docs/adrs/0001-storage-engine.md))。
-Windows/Linux 向けのビルド・配布は `.github/workflows/release.yml`
-(バージョンタグ push または手動実行) で行う。
+
+## リリース
+
+`Cargo.toml` の `version` と同じ番号のタグ (`v0.1.0` など) を push すると、
+`.github/workflows/release.yml` が次のファイルをビルドし、GitHub Releases に公開する。
+手動実行ではビルドだけを行う。
+
+| ファイル | 内容 |
+|---|---|
+| `mailsentry-linux-x86_64.tar.gz` / `mailsentry-windows-x86_64.zip` | ローカル実行用の `mailsentry-sorter` と `mailsentry-cli` |
+| `mailsentry-lambda-arm64.zip` | AWS Lambda 用。関数のコードにそのまま指定できる |
+| `mailsentry-cli-aws-linux-x86_64.tar.gz` | DynamoDB に対応した `mailsentry-cli` (静的リンク) |
+| `SHA256SUMS` | 各ファイルの SHA-256 |
 
 ## 使い方 (現状の実装範囲)
 

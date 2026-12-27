@@ -56,6 +56,8 @@
 
 ## 4. `mailsentry-cli` からの利用
 
+リリースの `mailsentry-cli-aws-linux-x86_64.tar.gz` を使うか、次のようにビルドする。
+
 ```sh
 cargo build --release -p mailsentry-cli --features aws
 ```
