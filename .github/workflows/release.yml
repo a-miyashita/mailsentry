@@ -29,9 +29,35 @@ jobs:
             exit 1
           fi
 
+  # 各配布ファイルに同梱する、依存ライブラリのライセンス一覧 (設定は about.toml)。
+  licenses:
+    needs: check-version
+    runs-on: ubuntu-latest
+    env:
+      CARGO_ABOUT: cargo-about-0.9.3-x86_64-unknown-linux-musl
+      CARGO_ABOUT_URL: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3
+      CARGO_ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-about
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "$CARGO_ABOUT_URL/$CARGO_ABOUT.tar.gz"
+          printf '%s  %s\n' "$CARGO_ABOUT_SHA256" "$CARGO_ABOUT.tar.gz" | sha256sum -c
+          tar xzf "$CARGO_ABOUT.tar.gz"
+          echo "$RUNNER_TEMP/$CARGO_ABOUT" >> "$GITHUB_PATH"
+      - name: Generate
+        run: cargo about generate --workspace --all-features --locked --fail -o THIRD_PARTY_LICENSES.txt about.hbs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: licenses
+          path: THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
+
   # ローカル実行用 (SQLite)。
   local:
-    needs: check-version
+    needs: [check-version, licenses]
     strategy:
       fail-fast: false
       matrix:
@@ -46,18 +72,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked -p mailsentry-sorter -p mailsentry-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir dist
-          cp target/release/mailsentry-sorter target/release/mailsentry-cli README.md dist/
+          cp target/release/mailsentry-sorter target/release/mailsentry-cli dist/
+          cp README.md LICENSE THIRD_PARTY_LICENSES.txt dist/
           tar czf ${{ matrix.asset }} -C dist .
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item target/release/mailsentry-sorter.exe, target/release/mailsentry-cli.exe, README.md dist/
+          Copy-Item target/release/mailsentry-sorter.exe, target/release/mailsentry-cli.exe dist/
+          Copy-Item README.md, LICENSE, THIRD_PARTY_LICENSES.txt dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
         with:
@@ -68,7 +99,7 @@ jobs:
   # DynamoDB に設定を登録するための CLI。ディストリビューションや glibc の
   # バージョンによらず動くよう、静的リンクにする。
   cli-aws:
-    needs: check-version
+    needs: [check-version, licenses]
     runs-on: ubuntu-latest
     env:
       TARGET: x86_64-unknown-linux-musl
@@ -84,8 +115,13 @@ jobs:
         run: cargo build --release --locked --target "$TARGET" -p mailsentry-cli --features aws
       - name: Check that it runs in another distribution
         run: docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" alpine /b/mailsentry-cli --version
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
       - name: Package
-        run: tar czf "$ASSET" -C "target/$TARGET/release" mailsentry-cli
+        run: |
+          tar czf "$ASSET" LICENSE THIRD_PARTY_LICENSES.txt \
+            -C "target/$TARGET/release" mailsentry-cli
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET }}
@@ -94,7 +130,7 @@ jobs:
 
   # Lambda 関数にそのまま指定できる zip。
   lambda:
-    needs: check-version
+    needs: [check-version, licenses]
     runs-on: ubuntu-latest
     env:
       ASSET: mailsentry-lambda-arm64.zip
@@ -121,8 +157,13 @@ jobs:
           printf '%s\n' "$tools" "$tools/$ZIG" >> "$GITHUB_PATH"
       - name: Build
         run: cargo lambda build --release --locked --arm64 --output-format zip -p mailsentry-lambda --features aws
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
       - name: Package
-        run: cp target/lambda/mailsentry-lambda/bootstrap.zip "$ASSET"
+        run: |
+          cp target/lambda/mailsentry-lambda/bootstrap.zip "$ASSET"
+          zip "$ASSET" LICENSE THIRD_PARTY_LICENSES.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET }}
@@ -161,6 +202,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: mailsentry-*
           merge-multiple: true
       - name: Create the release
         env:

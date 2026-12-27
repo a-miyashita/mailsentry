@@ -49,6 +49,9 @@ SQLite・TLS とも静的リンク、[ADR-0001](docs/adrs/0001-storage-engine.md
 | `mailsentry-cli-aws-linux-x86_64.tar.gz` | DynamoDB に対応した `mailsentry-cli` (静的リンク) |
 | `SHA256SUMS` | 各ファイルの SHA-256 |
 
+各ファイルには、依存ライブラリのライセンス一覧 (`THIRD_PARTY_LICENSES.txt`) を同梱する。
+使えるライセンスは [`about.toml`](about.toml) で管理する。
+
 ## 使い方 (現状の実装範囲)
 
 ```sh
@@ -93,3 +96,7 @@ MVP のコマンド一式は実装済み。実アカウントに対する IMAP �
 ([docs/specs/03-classification-jev.md](docs/specs/03-classification-jev.md) #2)。
 `schedule install` の実際の登録 (crontab への書き込み・Windows での動作) は
 未検証のため、利用前に一度お手元の環境で動作確認すること。
+
+## ライセンス
+
+[MIT License](LICENSE)
