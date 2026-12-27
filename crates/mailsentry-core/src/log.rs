@@ -59,6 +59,14 @@ pub fn list_recent(
     Ok(rows)
 }
 
+/// アカウントのログをすべて削除し、削除した件数を返す。
+pub fn delete_all(conn: &Connection, account_id: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM classification_log WHERE account_id = ?1",
+        params![account_id],
+    )?)
+}
+
 fn row_to_log_entry(row: &Row) -> rusqlite::Result<LogEntry> {
     Ok(LogEntry {
         id: row.get(0)?,

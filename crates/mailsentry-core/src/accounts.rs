@@ -3,6 +3,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::Result;
+use crate::log;
 use crate::models::{Account, NewAccount};
 
 pub fn insert(conn: &Connection, new: &NewAccount) -> Result<i64> {
@@ -70,8 +71,18 @@ pub fn update_uid_validity(conn: &Connection, account_id: i64, uid_validity: i64
     Ok(())
 }
 
-pub fn delete_by_name(conn: &Connection, name: &str) -> Result<usize> {
-    Ok(conn.execute("DELETE FROM accounts WHERE name = ?1", params![name])?)
+/// アカウントを、処理状態・分類ログとともに削除する。削除したログの件数を返す
+/// (該当するアカウントが無ければ `None`)。処理済み区間と再試行待ちは、外部キーの
+/// `ON DELETE CASCADE` で連動して消える。
+pub fn delete_by_name(conn: &Connection, name: &str) -> Result<Option<usize>> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(account) = find_by_name(&tx, name)? else {
+        return Ok(None);
+    };
+    let deleted_logs = log::delete_all(&tx, account.id)?;
+    tx.execute("DELETE FROM accounts WHERE id = ?1", params![account.id])?;
+    tx.commit()?;
+    Ok(Some(deleted_logs))
 }
 
 const SELECT_COLUMNS: &str = "SELECT id, name, imap_host, imap_port, imap_use_tls, username, \
@@ -95,7 +106,9 @@ fn row_to_account(row: &Row) -> rusqlite::Result<Account> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
+    use crate::models::NewLogEntry;
+    use crate::processed::{self, ProcessedRanges};
+    use crate::{db, retries};
 
     fn sample() -> NewAccount {
         NewAccount {
@@ -174,8 +187,58 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         insert(&conn, &sample()).unwrap();
 
-        assert_eq!(delete_by_name(&conn, "personal").unwrap(), 1);
+        assert_eq!(delete_by_name(&conn, "personal").unwrap(), Some(0));
         assert!(find_by_name(&conn, "personal").unwrap().is_none());
-        assert_eq!(delete_by_name(&conn, "personal").unwrap(), 0);
+        assert_eq!(delete_by_name(&conn, "personal").unwrap(), None);
+    }
+
+    #[test]
+    fn delete_by_name_removes_logs_and_state_of_that_account_only() {
+        let conn = db::open_in_memory().unwrap();
+        let personal = insert(&conn, &sample()).unwrap();
+        let work = insert(
+            &conn,
+            &NewAccount {
+                name: "work".into(),
+                ..sample()
+            },
+        )
+        .unwrap();
+        let mut ranges = ProcessedRanges::default();
+        ranges.insert(1, 10);
+        for id in [personal, work] {
+            for message_uid in [1, 2] {
+                log::insert(
+                    &conn,
+                    id,
+                    &NewLogEntry {
+                        message_uid,
+                        message_id_header: None,
+                        matched_categories: None,
+                        resolved_category: None,
+                        moved_to_folder: None,
+                        status: "skipped".into(),
+                        error_message: None,
+                    },
+                )
+                .unwrap();
+            }
+            processed::save(&conn, id, &ranges).unwrap();
+            retries::record_failure(&conn, id, 3, "e", 0).unwrap();
+        }
+
+        assert_eq!(delete_by_name(&conn, "personal").unwrap(), Some(2));
+
+        assert!(find_by_name(&conn, "personal").unwrap().is_none());
+        let logs = log::list_recent(&conn, None, 10).unwrap();
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().all(|l| l.account_id == work));
+        assert_eq!(
+            processed::load(&conn, personal).unwrap(),
+            ProcessedRanges::default()
+        );
+        assert_eq!(processed::load(&conn, work).unwrap(), ranges);
+        assert!(retries::list(&conn, personal).unwrap().is_empty());
+        assert_eq!(retries::list(&conn, work).unwrap().len(), 1);
     }
 }

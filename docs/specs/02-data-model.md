@@ -93,7 +93,7 @@
 | カラム | 型 | 説明 |
 |---|---|---|
 | id | INTEGER PK | |
-| account_id | INTEGER FK → accounts.id | |
+| account_id | INTEGER FK → accounts.id | アカウント削除時に、アプリケーション側で同時に削除する |
 | message_uid | INTEGER | 対象メールの IMAP UID |
 | message_id_header | TEXT | Message-ID ヘッダー (重複検知・デバッグ用) |
 | matched_categories | TEXT (JSON) | 例: `[{"category":"spam","probability":0.94}, ...]` |

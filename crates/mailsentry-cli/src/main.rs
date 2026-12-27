@@ -71,8 +71,11 @@ enum AccountAction {
     Add(AccountAddArgs),
     /// 登録済みアカウントを一覧表示する
     List,
-    /// アカウントを削除する
+    /// アカウントを、処理状態・分類ログとともに削除する
     Remove { name: String },
+    /// 受信箱に今あるメールを、分類せずにすべて処理済みにする
+    /// (以後に届いたメールだけを振り分けたい場合に、初回実行の前に使う)
+    MarkProcessed { name: String },
     /// IMAP 接続確認
     Test { name: String },
 }
@@ -257,7 +260,7 @@ fn main() -> Result<()> {
     let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
 
     match cli.command {
-        Command::Account { action } => handle_account(&store, &secret_box, action)?,
+        Command::Account { action } => handle_account(&paths, &store, &secret_box, action)?,
         Command::Category { action } => handle_category(&store, action)?,
         Command::Jev { action } => handle_jev(&store, &secret_box, action)?,
         Command::Schedule { action } => handle_schedule(&paths, &store, action)?,
@@ -270,7 +273,23 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn handle_account(store: &dyn Store, secret_box: &SecretBox, action: AccountAction) -> Result<()> {
+/// 振り分け処理と競合する操作の前に、ロックを取得する。
+fn acquire_lock(paths: &MailSentryPaths) -> Result<lock::LockGuard> {
+    match lock::acquire(&paths.lock_path()) {
+        Ok(guard) => Ok(guard),
+        Err(CoreError::LockHeld) => {
+            bail!("既に振り分け処理が実行中です (別プロセスがロックを保持しています)。")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn handle_account(
+    paths: &MailSentryPaths,
+    store: &dyn Store,
+    secret_box: &SecretBox,
+    action: AccountAction,
+) -> Result<()> {
     match action {
         AccountAction::Add(args) => {
             let password = match args.password {
@@ -309,11 +328,22 @@ fn handle_account(store: &dyn Store, secret_box: &SecretBox, action: AccountActi
             }
         }
         AccountAction::Remove { name } => {
-            let deleted = store.delete_account(&name)?;
-            if deleted == 0 {
+            let _lock = acquire_lock(paths)?;
+            let Some(deleted_logs) = store.delete_account(&name)? else {
                 bail!("アカウント '{name}' は見つかりませんでした");
-            }
-            println!("アカウント '{name}' を削除しました");
+            };
+            println!("アカウント '{name}' を削除しました (分類ログ {deleted_logs} 件も削除)");
+        }
+        AccountAction::MarkProcessed { name } => {
+            let _lock = acquire_lock(paths)?;
+            let account = store
+                .find_account(&name)?
+                .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
+            let summary = pipeline::mark_all_processed(store, secret_box, &account)?;
+            println!(
+                "アカウント '{name}' の未処理メール {} 件を処理済みにしました (再試行の取り消し {} 件)",
+                summary.marked, summary.cleared_retries
+            );
         }
         AccountAction::Test { name } => {
             let account = store
@@ -584,13 +614,7 @@ fn handle_run(
         );
     }
 
-    let _lock = match lock::acquire(&paths.lock_path()) {
-        Ok(guard) => guard,
-        Err(CoreError::LockHeld) => {
-            bail!("既に振り分け処理が実行中です (別プロセスがロックを保持しています)。");
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let _lock = acquire_lock(paths)?;
 
     let target_accounts = match &args.account {
         Some(name) => {

@@ -5,7 +5,8 @@
 
 ## 1. 多重起動防止
 
-- `~/.mailsentry/mailsentry.lock` をロックファイルとして使用。
+- `~/.mailsentry/mailsentry.lock` をロックファイルとして使用。`mailsentry-cli` の
+  `run`・`account mark-processed`・`account remove` も同じロックを取得する。
 - 起動時にロック取得を試み、既に他プロセスが実行中であれば即座に終了コード
   (例: `75` = 一時的に処理不可) で終了しログに記録する。
 - 前回異常終了でロックが残存するケースに備え、ロックファイルに PID と開始時刻を
