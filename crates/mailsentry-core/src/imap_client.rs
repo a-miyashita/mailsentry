@@ -43,7 +43,7 @@ pub struct MailboxInfo {
     pub exists: u32,
 }
 
-/// `fetch_messages` で取得したメール1件分。
+/// `fetch_message` で取得したメール1件分。
 #[derive(Debug, Clone)]
 pub struct FetchedMessage {
     pub uid: u32,
@@ -166,39 +166,33 @@ impl<T: Read + Write> ImapConnection<T> {
     }
 
     /// 指定した UID のメールの本文・ヘッダーを取得する (呼び出し前に
-    /// [`Self::select`] していること)。返る順序は不定 (サーバー依存) なので、
-    /// 呼び出し側で必要なら並べ替えること。`BODY.PEEK` を使うため `\Seen` は
-    /// 変化しない。存在しない UID は結果に含まれない。
-    pub fn fetch_messages(&mut self, uids: &[u32]) -> Result<Vec<FetchedMessage>> {
-        // コマンドが長くなりすぎないよう、一定件数ずつ問い合わせる。
-        const CHUNK: usize = 50;
+    /// [`Self::select`] していること)。メールが存在しなければ `None` を返す。
+    /// `BODY.PEEK` を使うため `\Seen` は変化しない。
+    ///
+    /// 添付ファイルを含む全体をメモリに載せるため、複数件をまとめて取得する
+    /// 手段は用意していない。
+    pub fn fetch_message(&mut self, uid: u32) -> Result<Option<FetchedMessage>> {
+        let fetches = self
+            .session
+            .uid_fetch(
+                uid.to_string(),
+                "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])",
+            )
+            .map_err(|e| CoreError::Imap(e.to_string()))?;
 
-        let mut messages = Vec::with_capacity(uids.len());
-        for chunk in uids.chunks(CHUNK) {
-            let set = chunk
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let fetches = self
-                .session
-                .uid_fetch(&set, "(ENVELOPE BODY.PEEK[HEADER] BODY.PEEK[TEXT])")
-                .map_err(|e| CoreError::Imap(e.to_string()))?;
-
-            for fetch in fetches.iter() {
-                let Some(uid) = fetch.uid else { continue };
-                let envelope = fetch.envelope();
-                messages.push(FetchedMessage {
-                    uid,
-                    message_id: envelope.and_then(envelope_message_id),
-                    subject: envelope.and_then(envelope_subject),
-                    from: envelope.and_then(envelope_from),
-                    header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
-                    body: fetch.text().map(<[u8]>::to_vec).unwrap_or_default(),
-                });
+        // 他のメールのフラグ変更などが、応答に混ざることがある (RFC 3501 #7)。
+        let message = fetches.iter().find(|f| f.uid == Some(uid)).map(|fetch| {
+            let envelope = fetch.envelope();
+            FetchedMessage {
+                uid,
+                message_id: envelope.and_then(envelope_message_id),
+                subject: envelope.and_then(envelope_subject),
+                from: envelope.and_then(envelope_from),
+                header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+                body: fetch.text().map(<[u8]>::to_vec).unwrap_or_default(),
             }
-        }
-        Ok(messages)
+        });
+        Ok(message)
     }
 
     /// メールを `target_folder` へ移動する。
@@ -288,6 +282,7 @@ pub(crate) mod test_support {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::sync::Mutex;
     use std::thread;
 
     /// テスト専用: TLS を介さずプレーンな TCP で接続する
@@ -339,6 +334,15 @@ pub(crate) mod test_support {
     /// EXPUNGE / LOGOUT に対して、テストが必要とする範囲だけ応答する。
     /// COPY / EXPUNGE には成功を返すだけで、受信箱の内容は変化しない。
     pub(crate) fn spawn_fake_server(messages: Vec<FakeMessage>) -> std::net::SocketAddr {
+        spawn_recording_server(messages).0
+    }
+
+    /// [`spawn_fake_server`] に加え、受け取ったコマンド (タグを除く) の記録を返す。
+    pub(crate) fn spawn_recording_server(
+        messages: Vec<FakeMessage>,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&commands);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -365,6 +369,7 @@ pub(crate) mod test_support {
                 let tag = parts.next().unwrap_or("*");
                 let rest = parts.next().unwrap_or("");
                 let upper = rest.to_ascii_uppercase();
+                recorder.lock().unwrap().push(rest.to_string());
 
                 if upper.starts_with("LOGIN") {
                     write_line(&mut writer, &format!("{tag} OK LOGIN completed"));
@@ -460,7 +465,7 @@ pub(crate) mod test_support {
             }
         });
 
-        addr
+        (addr, commands)
     }
 
     fn write_line(writer: &mut impl Write, line: &str) {
@@ -511,14 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn fetch_messages_parses_envelope_and_body() {
+    fn fetch_message_parses_envelope_and_body() {
         let addr = spawn_fake_server(vec![FakeMessage::default()]);
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
-        let messages = conn.fetch_messages(&[2]).unwrap();
-        assert_eq!(messages.len(), 1);
-        let msg = &messages[0];
+        let msg = conn.fetch_message(2).unwrap().unwrap();
         assert_eq!(msg.uid, 2);
         assert_eq!(msg.subject.as_deref(), Some("hello"));
         assert_eq!(msg.from.as_deref(), Some("Alice <alice@example.com>"));
@@ -550,26 +553,13 @@ mod tests {
     }
 
     #[test]
-    fn fetch_messages_returns_only_requested_uids_across_chunks() {
-        let uids: Vec<u32> = (1..=120).collect();
-        let addr = spawn_fake_server(many(&uids));
+    fn fetch_message_returns_only_the_requested_uid() {
+        let addr = spawn_fake_server(many(&[1, 2, 3]));
         let mut conn = connect(addr).unwrap();
         conn.select("INBOX").unwrap();
 
-        assert!(conn.fetch_messages(&[]).unwrap().is_empty());
-        // 存在しない UID は結果に含まれない。
-        assert!(conn.fetch_messages(&[999]).unwrap().is_empty());
-
-        // 50 件ずつの分割 (3 回) をまたぐ指定でも、指定した UID だけが返る。
-        let wanted: Vec<u32> = (1..=120).step_by(2).collect();
-        let mut got: Vec<u32> = conn
-            .fetch_messages(&wanted)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.uid)
-            .collect();
-        got.sort_unstable();
-        assert_eq!(got, wanted);
+        assert_eq!(conn.fetch_message(3).unwrap().unwrap().uid, 3);
+        assert!(conn.fetch_message(999).unwrap().is_none());
     }
 
     #[test]
