@@ -5,14 +5,14 @@ use rusqlite::{params, Connection, Row};
 use crate::error::Result;
 use crate::models::{LogEntry, NewLogEntry};
 
-pub fn insert(conn: &Connection, entry: &NewLogEntry) -> Result<i64> {
+pub fn insert(conn: &Connection, account_id: i64, entry: &NewLogEntry) -> Result<i64> {
     conn.execute(
         "INSERT INTO classification_log
             (account_id, message_uid, message_id_header, matched_categories,
              resolved_category, moved_to_folder, status, error_message)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            entry.account_id,
+            account_id,
             entry.message_uid,
             entry.message_id_header,
             entry.matched_categories,
@@ -97,9 +97,8 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_entry(account_id: i64, uid: i64) -> NewLogEntry {
+    fn sample_entry(uid: i64) -> NewLogEntry {
         NewLogEntry {
-            account_id,
             message_uid: uid,
             message_id_header: Some(format!("<{uid}@example.com>")),
             matched_categories: Some(r#"[{"category":"spam","probability":0.9}]"#.to_string()),
@@ -115,8 +114,8 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         let account_id = seed_account(&conn, "personal");
 
-        insert(&conn, &sample_entry(account_id, 1)).unwrap();
-        insert(&conn, &sample_entry(account_id, 2)).unwrap();
+        insert(&conn, account_id, &sample_entry(1)).unwrap();
+        insert(&conn, account_id, &sample_entry(2)).unwrap();
 
         let entries = list_recent(&conn, None, 10).unwrap();
         assert_eq!(entries.len(), 2);
@@ -130,8 +129,8 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         let a = seed_account(&conn, "a");
         let b = seed_account(&conn, "b");
-        insert(&conn, &sample_entry(a, 1)).unwrap();
-        insert(&conn, &sample_entry(b, 2)).unwrap();
+        insert(&conn, a, &sample_entry(1)).unwrap();
+        insert(&conn, b, &sample_entry(2)).unwrap();
 
         let entries = list_recent(&conn, Some(a), 10).unwrap();
         assert_eq!(entries.len(), 1);
@@ -143,7 +142,7 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         let account_id = seed_account(&conn, "personal");
         for uid in 1..=5 {
-            insert(&conn, &sample_entry(account_id, uid)).unwrap();
+            insert(&conn, account_id, &sample_entry(uid)).unwrap();
         }
 
         let entries = list_recent(&conn, None, 2).unwrap();

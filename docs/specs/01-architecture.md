@@ -21,6 +21,9 @@ mailsentry/
 |---|---|
 | `config` | `~/.mailsentry` ディレクトリの解決・作成、DB 接続の確立 |
 | `db` | スキーマ定義・マイグレーション・CRUD (アカウント/カテゴリ/設定/ログ) |
+| `store` | 保存先の抽象化 (`Store` trait) と SQLite 実装。sorter・cli・`pipeline` は
+  これを通して読み書きする ([ADR-0005](../adrs/0005-store-abstraction.md)) |
+| `mime` | メールの MIME・文字コードをデコードし、分類用テキストへ正規化する |
 | `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。バックエンドは
   未確定事項 Q3 の結論により決定 |
 | `imap_client` | IMAP 接続、フォルダ一覧取得、未処理メール取得、MOVE 操作 |

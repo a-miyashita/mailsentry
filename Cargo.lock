@@ -919,7 +919,6 @@ dependencies = [
  "clap",
  "mailsentry-core",
  "rpassword",
- "rusqlite",
 ]
 
 [[package]]

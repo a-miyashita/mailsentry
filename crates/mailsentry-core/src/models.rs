@@ -91,7 +91,6 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone)]
 pub struct NewLogEntry {
-    pub account_id: i64,
     pub message_uid: i64,
     pub message_id_header: Option<String>,
     pub matched_categories: Option<String>,

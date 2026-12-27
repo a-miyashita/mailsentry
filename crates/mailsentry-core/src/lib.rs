@@ -22,6 +22,8 @@ pub mod retries;
 pub mod secret;
 pub mod settings;
 pub mod sorting;
+pub mod store;
 
 pub use error::{CoreError, Result};
 pub use paths::MailSentryPaths;
+pub use store::{SqliteStore, Store};

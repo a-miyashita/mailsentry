@@ -13,4 +13,3 @@ mailsentry-core = { path = "../mailsentry-core" }
 anyhow.workspace = true
 clap.workspace = true
 rpassword.workspace = true
-rusqlite.workspace = true
