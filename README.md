@@ -79,4 +79,4 @@ MVP のコマンド一式は実装済み。実アカウントに対する IMAP �
 を参照。Jev API は `noul` 型質問での実リクエスト/レスポンスを実機確認済み
 ([docs/specs/03-classification-jev.md](docs/specs/03-classification-jev.md) #2)。
 `schedule install` の実際の登録 (crontab への書き込み・Windows での動作) は
-開発環境では未検証のため、利用前に一度お手元の環境で動作確認すること。
+未検証のため、利用前に一度お手元の環境で動作確認すること。

@@ -100,9 +100,9 @@ mailsentry-cli log show --limit 20
 
 - IMAP は ID/パスワードのみ対応。Gmail 等の 2 要素認証アカウントは
   アプリパスワードを発行して使うこと (OAuth2 は未対応)。
-- Jev の実際の API 仕様はサービス開始直後のため未検証。想定外のエラーが
-  出た場合は [`03-classification-jev.md`](03-classification-jev.md) の
-  注意書きを参照。
-- `schedule install` は実際の `crontab`/`schtasks` への書き込みを開発環境
-  では検証していない。初回はまず `--print-only` で内容を確認してから
+- Jev の API は、分類に使う `noul` 型の成功レスポンスだけを実際の API で確認済み。
+  エラー時のレスポンス形式などは未確認のため、想定外のエラーが出た場合は
+  [`03-classification-jev.md`](03-classification-jev.md) の注意書きを参照。
+- `schedule install` は実際の `crontab`/`schtasks` への書き込みを
+  検証していない。初回はまず `--print-only` で内容を確認してから
   実行することを推奨する。
