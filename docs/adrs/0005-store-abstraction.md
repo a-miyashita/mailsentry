@@ -28,7 +28,13 @@ DynamoDB 実装を使う。
 ## Amendments
 
 - 2026-12-27: DynamoDB 実装を追加した ([08-dynamodb-store.md](../specs/08-dynamodb-store.md))。
-  - Cargo の `dynamodb` feature で分け、既定のビルドには AWS SDK を含めない。
+  - Cargo の `aws` feature で分け、既定のビルドには AWS SDK を含めない。
   - AWS SDK は非同期だが、`Store` は同期のままとする。IMAP と Jev の処理が同期で
     あり、全体を非同期にする利点が小さいため。`DynamoDbStore` が専用のランタイムを
     内部に持つ。
+- 2026-12-27: `mailsentry-cli` から DynamoDB を使えるようにした。
+  - DynamoDB を使う場合、認証情報は SSM Parameter Store に置き、DynamoDB には
+    パラメータの名前だけを保存する。[ADR-0003](0003-secret-storage.md) の鍵ファイルは
+    複数の環境で共有しにくいため。ローカル実行の保存方式は変えない。
+  - 設定は `mailsentry-cli` で登録し、テーブルへの直接の書き込みは想定しない。
+    項目の形式を内部仕様にとどめ、変更できるようにするため。

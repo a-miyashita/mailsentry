@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::Result;
 use crate::log;
-use crate::models::{Account, NewAccount};
+use crate::models::{Account, AccountUpdate, NewAccount};
 
 pub fn insert(conn: &Connection, new: &NewAccount) -> Result<i64> {
     conn.execute(
@@ -57,6 +57,17 @@ pub fn set_enabled(conn: &Connection, name: &str, enabled: bool) -> Result<()> {
         params![enabled, name],
     )?;
     Ok(())
+}
+
+/// 該当する名前のアカウントが無ければ 0 を返す。
+pub fn update(conn: &Connection, name: &str, patch: &AccountUpdate) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE accounts
+         SET imap_port = ?1, imap_use_tls = ?2, secret_ref = ?3,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE name = ?4",
+        params![patch.imap_port, patch.imap_use_tls, patch.secret_ref, name],
+    )?)
 }
 
 /// 現在の UIDVALIDITY を記録する。変化したときは処理済み区間も同時に

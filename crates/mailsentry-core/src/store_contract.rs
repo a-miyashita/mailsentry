@@ -3,12 +3,14 @@
 use crate::models::{Account, CategoryUpdate, NewAccount, NewCategory, NewLogEntry};
 use crate::presets::{self, PresetOverrides, SyncStatus};
 use crate::processed::ProcessedRanges;
+use crate::provision::{self, Upsert};
 use crate::store::Store;
 use crate::CoreError;
 
 /// すべての項目を検証する。`new_store` は、渡された名前の空の保存先を作る。
 pub(crate) fn check_all(new_store: impl Fn(&str) -> Box<dyn Store>) {
     accounts_are_listed_by_name(&*new_store("accounts"));
+    upsert_can_be_repeated(&*new_store("upsert"));
     progress_roundtrips_with_uid_validity(&*new_store("progress"));
     delete_account_removes_only_its_own_data(&*new_store("delete"));
     categories_can_be_edited(&*new_store("categories"));
@@ -94,6 +96,78 @@ fn accounts_are_listed_by_name(store: &dyn Store) {
     assert_eq!(names(store.list_accounts().unwrap()), ["a", "b"]);
     assert_eq!(names(store.list_enabled_accounts().unwrap()), ["a", "b"]);
     assert!(store.insert_account(&new_account("a")).is_err());
+}
+
+fn upsert_can_be_repeated(store: &dyn Store) {
+    let account = new_account("a");
+    let upsert = |new: &NewAccount| provision::upsert_account(store, new);
+    assert_eq!(upsert(&account).unwrap(), Upsert::Created);
+    let saved = store.find_account("a").unwrap().unwrap();
+    store.save_progress(&saved, &ranges(&[(1, 9)]), 42).unwrap();
+
+    let changed = NewAccount {
+        imap_port: 1993,
+        secret_ref: "new-blob".into(),
+        ..account.clone()
+    };
+    assert_eq!(upsert(&changed).unwrap(), Upsert::Updated);
+    let saved = store.find_account("a").unwrap().unwrap();
+    assert_eq!(
+        (saved.imap_port, saved.secret_ref.as_str()),
+        (1993, "new-blob")
+    );
+    // 処理状態は失われない。
+    assert_eq!(store.load_progress(&saved).unwrap(), ranges(&[(1, 9)]));
+
+    let moved = NewAccount {
+        source_folder: "Other".into(),
+        ..changed
+    };
+    assert!(matches!(
+        upsert(&moved),
+        Err(CoreError::AccountMailboxChanged(_))
+    ));
+    assert_eq!(store.find_account("a").unwrap(), Some(saved));
+
+    let category = new_category("c", 5);
+    let upsert = |new: &NewCategory| provision::upsert_category(store, new).unwrap();
+    assert_eq!(upsert(&category), Upsert::Created);
+    store.set_category_enabled("c", false).unwrap();
+    let changed = NewCategory {
+        threshold: 0.9,
+        jev_instructions: Some("変更後".into()),
+        ..category
+    };
+    assert_eq!(upsert(&changed), Upsert::Updated);
+    let saved = store.list_categories().unwrap().remove(0);
+    assert_eq!(
+        (saved.threshold, saved.jev_instructions.as_deref()),
+        (0.9, Some("変更後"))
+    );
+    assert!(!saved.enabled, "有効/無効は変えない");
+
+    let spam = presets::find("spam").unwrap();
+    let to_folder = |folder: &str| PresetOverrides {
+        target_folder: Some(folder.into()),
+        ..Default::default()
+    };
+    let upsert = |overrides: &PresetOverrides| provision::upsert_preset(store, spam, overrides);
+    assert_eq!(upsert(&to_folder("Junk")).unwrap(), Upsert::Created);
+    assert_eq!(upsert(&to_folder("Spam2")).unwrap(), Upsert::Updated);
+    let list = store.list_categories().unwrap();
+    let saved = list.iter().find(|c| c.name == "spam").unwrap();
+    assert_eq!(saved.target_folder, "Spam2");
+    assert_eq!(saved.preset_id.as_deref(), Some("spam"));
+
+    // 同名の自作カテゴリを、プリセットで上書きしない。
+    let conflicting = PresetOverrides {
+        name: Some("c".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        upsert(&conflicting),
+        Err(CoreError::CategoryExists(_))
+    ));
 }
 
 fn progress_roundtrips_with_uid_validity(store: &dyn Store) {

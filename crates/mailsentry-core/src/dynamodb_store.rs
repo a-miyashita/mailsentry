@@ -16,7 +16,8 @@ use aws_sdk_dynamodb::Client;
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    Account, Category, CategoryUpdate, LogEntry, NewAccount, NewCategory, NewLogEntry, RetryEntry,
+    Account, AccountUpdate, Category, CategoryUpdate, LogEntry, NewAccount, NewCategory,
+    NewLogEntry, RetryEntry,
 };
 use crate::presets::{self, Preset, PresetOverrides, SyncOutcome, SyncStatus};
 use crate::processed::ProcessedRanges;
@@ -30,6 +31,10 @@ const CATEGORY: &str = "CATEGORY#";
 const SETTING: &str = "SETTING#";
 const CURSOR: &str = "CURSOR";
 const RETRY: &str = "RETRY#";
+const LOCK: &str = "LOCK";
+
+/// ロックの有効期間。異常終了でロックが残っても、これを過ぎれば取得できる。
+const LOCK_LEASE_SECS: u64 = 30 * 60;
 
 /// 分類ログの保存期間。過ぎたログは DynamoDB の TTL 機能が削除する。
 const LOG_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
@@ -62,6 +67,38 @@ impl DynamoDbStore {
             table: table.into(),
             runtime,
         })
+    }
+
+    /// 多重起動防止のロックを取得する。戻り値を破棄すると解放される。
+    /// 他のプロセスが取得中なら `CoreError::LockHeld` を返す。
+    pub fn acquire_lock(&self) -> Result<DynamoDbLock<'_>> {
+        let now = unix_time(SystemTime::now());
+        let owner = format!("{}-{}", std::process::id(), now.as_nanos());
+        let mut item = key(LOCK, LOCK);
+        item.insert("lock_owner".into(), s(&owner));
+        item.insert("locked_until".into(), n(now.as_secs() + LOCK_LEASE_SECS));
+        // SDK が応答を受け取れずに再送した場合に備え、自分が取得済みでも成功とする。
+        let result = self.block_on(
+            self.client
+                .put_item()
+                .table_name(&self.table)
+                .set_item(Some(item))
+                .condition_expression(
+                    "attribute_not_exists(pk) OR locked_until < :now OR lock_owner = :owner",
+                )
+                .expression_attribute_values(":now", n(now.as_secs()))
+                .expression_attribute_values(":owner", s(&owner))
+                .send(),
+        );
+        match result {
+            Ok(_) => Ok(DynamoDbLock { store: self, owner }),
+            Err(SdkError::ServiceError(e))
+                if matches!(e.err(), PutItemError::ConditionalCheckFailedException(_)) =>
+            {
+                Err(CoreError::LockHeld)
+            }
+            Err(e) => Err(dynamo_error(e)),
+        }
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -297,6 +334,30 @@ impl DynamoDbStore {
     }
 }
 
+/// 取得中のロック。`Drop` で解放する。
+pub struct DynamoDbLock<'a> {
+    store: &'a DynamoDbStore,
+    owner: String,
+}
+
+impl Drop for DynamoDbLock<'_> {
+    fn drop(&mut self) {
+        // 有効期間を過ぎて他のプロセスが取得し直したロックは、消さない。
+        // 解放に失敗しても、有効期間が過ぎれば取得できる。
+        let _ = self.store.block_on(
+            self.store
+                .client
+                .delete_item()
+                .table_name(&self.store.table)
+                .key("pk", s(LOCK))
+                .key("sk", s(LOCK))
+                .condition_expression("lock_owner = :owner")
+                .expression_attribute_values(":owner", s(&self.owner))
+                .send(),
+        );
+    }
+}
+
 impl Store for DynamoDbStore {
     fn insert_account(&self, new: &NewAccount) -> Result<()> {
         let now = timestamp(SystemTime::now())?;
@@ -338,6 +399,20 @@ impl Store for DynamoDbStore {
         self.get(CONFIG, &format!("{ACCOUNT}{name}"))?
             .map(|item| self.to_account(&item))
             .transpose()
+    }
+
+    fn update_account(&self, name: &str, patch: &AccountUpdate) -> Result<usize> {
+        let updated = self.update_existing(
+            CONFIG,
+            &format!("{ACCOUNT}{name}"),
+            vec![
+                ("imap_port", n(patch.imap_port)),
+                ("imap_use_tls", AttributeValue::Bool(patch.imap_use_tls)),
+                ("secret_ref", s(&patch.secret_ref)),
+                ("updated_at", s(&timestamp(SystemTime::now())?)),
+            ],
+        )?;
+        Ok(usize::from(updated))
     }
 
     /// 途中で失敗してもやり直せるよう、アカウントの設定は最後に削除する。
@@ -612,7 +687,7 @@ enum Order {
     Descending,
 }
 
-fn new_runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn new_runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
@@ -696,6 +771,7 @@ fn to_category(item: &Item) -> Result<Category> {
         priority: number(item, "priority")?,
         create_folder_if_missing: boolean(item, "create_folder_if_missing")?,
         enabled: boolean(item, "enabled")?,
+        preset_id: optional_string(item, "preset_id"),
     })
 }
 
@@ -830,6 +906,26 @@ mod tests {
             Err(CoreError::AccountExists(_))
         ));
         assert_eq!(store.find_account("a").unwrap(), Some(account));
+    }
+
+    #[test]
+    #[ignore = "DynamoDB Local が必要"]
+    fn lock_is_exclusive_and_expires() {
+        let store = local_store("lock");
+        let first = store.acquire_lock().unwrap();
+        assert!(matches!(store.acquire_lock(), Err(CoreError::LockHeld)));
+        drop(first);
+
+        // 期限切れのロックは奪える。元の持ち主が解放しても、奪った側のロックは残る。
+        let stale = store.acquire_lock().unwrap();
+        store
+            .update_existing(LOCK, LOCK, vec![("locked_until", n(1))])
+            .unwrap();
+        let taken = store.acquire_lock().unwrap();
+        drop(stale);
+        assert!(matches!(store.acquire_lock(), Err(CoreError::LockHeld)));
+        drop(taken);
+        store.acquire_lock().unwrap();
     }
 
     #[test]

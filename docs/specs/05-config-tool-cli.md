@@ -6,18 +6,18 @@
 ## 1. コマンド体系 (`mailsentry-cli`)
 
 ```
-mailsentry-cli account add       # IMAP アカウント追加 (パスワードは省略時に対話入力)
+mailsentry-cli account add [--upsert]   # IMAP アカウント追加 (パスワードは省略時に対話入力)
 mailsentry-cli account list
 mailsentry-cli account remove <name>
 mailsentry-cli account test <name>      # IMAP 接続確認のみ実行
-mailsentry-cli account mark-processed <name>   # 今あるメールを分類せずに処理済みにする
+mailsentry-cli account mark-processed <name> [--if-uninitialized]   # 今あるメールを分類せずに処理済みにする
 
-mailsentry-cli category add             # カテゴリ追加 (名前/説明/しきい値/移動先フォルダ/優先順位)
+mailsentry-cli category add [--upsert]  # カテゴリ追加 (名前/説明/しきい値/移動先フォルダ/優先順位)
 mailsentry-cli category list
 mailsentry-cli category edit <name>
 mailsentry-cli category remove <name>
 mailsentry-cli category preset list     # 組み込みプリセットの一覧 (ADR-0006)
-mailsentry-cli category preset add <id> [--name N] [--target-folder F] [--threshold T] [--priority P]
+mailsentry-cli category preset add <id> [--name N] [--target-folder F] [--threshold T] [--priority P] [--upsert]
 mailsentry-cli category preset sync [--force]   # 未編集のプリセット由来カテゴリの指示文を最新化
 
 mailsentry-cli jev set-key [--key <key>]  # Jev API キー設定 (--key 省略時は対話的にマスク入力)
@@ -90,6 +90,9 @@ mailsentry-cli log show [--account <name>] [--limit N]
 - サーバーが UIDVALIDITY を返さない場合は、何も記録せずエラーにする。
 - 取り消すコマンドはない。
 
+- `--if-uninitialized` を付けると、処理状態が既に記録されている場合は何もしない。
+  スクリプトなどから繰り返し実行しても、未処理の新着を処理済みにしない。
+
 ## 4.3. `account remove` の挙動
 
 アカウントとともに、処理済み区間・再試行待ち・分類ログ (`classification_log`) を
@@ -97,6 +100,24 @@ mailsentry-cli log show [--account <name>] [--limit N]
 
 `account mark-processed` と `account remove` は、振り分け処理と同じロックを取得する。
 振り分けの実行中はエラーになる。
+
+## 4.4. `--upsert` の挙動
+
+`account add`・`category add`・`category preset add` は、同名の登録が既にあると
+エラーになる。`--upsert` を付けると、エラーにせず指定した内容に合わせる。
+
+- 省略したオプションは「変更しない」ではなく、既定値を指定したものとみなす。
+- **`account add`:** ポート・TLS・パスワードを変更できる。処理状態は維持する。
+  ホスト・ユーザー名・フォルダが変わる場合は、記録済みの処理状態が合わなくなるため
+  エラーにする (`account remove` で削除してから登録し直す)。
+- **`category add`:** 有効/無効の状態は変えない。
+- **`category preset add`:** 指示文は変えない (最新化は `category preset sync` で行う)。
+  同名でも、別のプリセットや自作のカテゴリならエラーにする。
+
+## 4.5. DynamoDB の利用
+
+`--dynamodb-table` を指定すると、保存先を DynamoDB に切り替える
+([08-dynamodb-store.md](08-dynamodb-store.md))。
 
 ## 5. 出力形式
 

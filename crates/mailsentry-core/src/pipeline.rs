@@ -62,7 +62,7 @@ use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClass
 use crate::mime;
 use crate::models::{Account, Category, NewLogEntry, RetryEntry};
 use crate::processed::ProcessedRanges;
-use crate::secret::SecretBox;
+use crate::secret::SecretResolver;
 use crate::sorting::{self, ResolvedCategory};
 use crate::store::Store;
 
@@ -122,7 +122,7 @@ pub fn build_questions(categories: &[Category]) -> Vec<ClassificationQuestion> {
 /// 妨げない (エラーはログ出力のうえ summary に集計される)。
 pub fn run(
     store: &dyn Store,
-    secret_box: &SecretBox,
+    secrets: &dyn SecretResolver,
     target_accounts: &[Account],
     categories: &[Category],
     classifier: &dyn EmailClassifier,
@@ -140,7 +140,7 @@ pub fn run(
     let mut summary = PipelineSummary::default();
 
     for account in target_accounts {
-        match process_account(store, secret_box, account, &ctx) {
+        match process_account(store, secrets, account, &ctx) {
             Ok(account_summary) => summary.merge(account_summary),
             Err(e) => {
                 eprintln!(
@@ -157,10 +157,10 @@ pub fn run(
 
 /// IMAP サーバーへ接続し、アカウントの走査対象フォルダを選択する。
 fn open_source_folder(
-    secret_box: &SecretBox,
+    secrets: &dyn SecretResolver,
     account: &Account,
 ) -> Result<(ImapConnection<TlsStream>, MailboxInfo)> {
-    let password = secret_box.decrypt(&account.secret_ref)?;
+    let password = secrets.resolve(&account.secret_ref)?;
     let imap_account = ImapAccount {
         host: account.imap_host.clone(),
         port: account.imap_port,
@@ -188,10 +188,10 @@ pub struct MarkProcessedSummary {
 /// UID の一覧だけを取得し、本文は取得しない。Jev にも問い合わせない。
 pub fn mark_all_processed(
     store: &dyn Store,
-    secret_box: &SecretBox,
+    secrets: &dyn SecretResolver,
     account: &Account,
 ) -> Result<MarkProcessedSummary> {
-    let (mut imap_conn, mailbox) = open_source_folder(secret_box, account)?;
+    let (mut imap_conn, mailbox) = open_source_folder(secrets, account)?;
     let summary = mark_selected_processed(store, &mut imap_conn, mailbox, account)?;
     imap_conn.logout()?;
     Ok(summary)
@@ -235,11 +235,11 @@ fn mark_selected_processed<T: Read + Write>(
 
 fn process_account(
     store: &dyn Store,
-    secret_box: &SecretBox,
+    secrets: &dyn SecretResolver,
     account: &Account,
     ctx: &ClassificationContext<'_>,
 ) -> Result<PipelineSummary> {
-    let (mut imap_conn, mailbox) = open_source_folder(secret_box, account)?;
+    let (mut imap_conn, mailbox) = open_source_folder(secrets, account)?;
     let summary = process_selected_account(store, &mut imap_conn, mailbox, account, ctx)?;
 
     imap_conn.logout()?;
@@ -676,6 +676,7 @@ mod tests {
             priority: 0,
             create_folder_if_missing: false,
             enabled: true,
+            preset_id: None,
         }
     }
 

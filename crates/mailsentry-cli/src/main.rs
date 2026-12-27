@@ -2,6 +2,7 @@
 //!
 //! コマンド体系は docs/specs/05-config-tool-cli.md に準拠する。
 
+mod backend;
 mod scheduler;
 
 use std::path::PathBuf;
@@ -12,8 +13,10 @@ use mailsentry_core::jev_client::{
     ClassificationQuestion, EmailClassifier, EmailState, JevClassifier,
 };
 use mailsentry_core::models::{NewAccount, NewCategory};
-use mailsentry_core::secret::SecretBox;
-use mailsentry_core::{lock, pipeline, presets, CoreError, MailSentryPaths, SqliteStore, Store};
+use mailsentry_core::provision::{self, Upsert};
+use mailsentry_core::{pipeline, presets, CoreError, MailSentryPaths, Store};
+
+use backend::Backend;
 
 const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
 
@@ -23,6 +26,16 @@ struct Cli {
     /// 設定ディレクトリ (既定: ~/.mailsentry)
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+
+    /// 設定と処理状態を、ローカルの SQLite ではなく、この名前の DynamoDB テーブルに
+    /// 保存する (`aws` feature を有効にしてビルドした場合のみ)
+    #[arg(
+        long,
+        global = true,
+        env = "MAILSENTRY_DYNAMODB_TABLE",
+        value_name = "TABLE"
+    )]
+    dynamodb_table: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -75,7 +88,13 @@ enum AccountAction {
     Remove { name: String },
     /// 受信箱に今あるメールを、分類せずにすべて処理済みにする
     /// (以後に届いたメールだけを振り分けたい場合に、初回実行の前に使う)
-    MarkProcessed { name: String },
+    MarkProcessed {
+        name: String,
+        /// 既に処理状態が記録されていれば何もしない (構成管理ツールなどから
+        /// 繰り返し実行しても、未処理の新着を処理済みにしないため)
+        #[arg(long)]
+        if_uninitialized: bool,
+    },
     /// IMAP 接続確認
     Test { name: String },
 }
@@ -94,10 +113,16 @@ struct AccountAddArgs {
     /// シェル履歴に残るため、対話入力の利用を推奨)
     #[arg(long)]
     password: Option<String>,
+    /// IMAP パスワードを保存した SSM パラメータの名前 (DynamoDB を使う場合は必須)
+    #[arg(long, value_name = "NAME", conflicts_with = "password")]
+    password_parameter: Option<String>,
     #[arg(long, default_value = "INBOX")]
     source_folder: String,
     #[arg(long, default_value_t = true)]
     tls: bool,
+    /// 既に登録済みなら、エラーにせず指定した内容に合わせる
+    #[arg(long)]
+    upsert: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -144,6 +169,10 @@ struct PresetAddArgs {
     threshold: Option<f64>,
     #[arg(long)]
     priority: Option<i64>,
+    /// 既に登録済みなら、エラーにせず移動先・しきい値・優先順位を指定した内容
+    /// (省略した項目は既定値) に合わせる。指示文は変えない
+    #[arg(long)]
+    upsert: bool,
 }
 
 #[derive(Args, Debug)]
@@ -160,6 +189,9 @@ struct CategoryAddArgs {
     /// 複数カテゴリがマッチした場合の優先順位 (小さいほど優先)
     #[arg(long, default_value_t = 100)]
     priority: i64,
+    /// 既に登録済みなら、エラーにせず指定した内容に合わせる
+    #[arg(long)]
+    upsert: bool,
 }
 
 #[derive(Args, Debug)]
@@ -197,6 +229,9 @@ struct SetKeyArgs {
     /// シェル履歴に残るため、対話入力の利用を推奨)
     #[arg(long)]
     key: Option<String>,
+    /// Jev API キーを保存した SSM パラメータの名前 (DynamoDB を使う場合は必須)
+    #[arg(long, value_name = "NAME", conflicts_with = "key")]
+    key_parameter: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -251,63 +286,63 @@ struct LogArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let paths = match &cli.config_dir {
-        Some(dir) => MailSentryPaths::with_root(dir),
-        None => MailSentryPaths::resolve()?,
+    let backend = match cli.dynamodb_table {
+        Some(table) => Backend::dynamodb(table)?,
+        None => Backend::local(match &cli.config_dir {
+            Some(dir) => MailSentryPaths::with_root(dir),
+            None => MailSentryPaths::resolve()?,
+        })?,
     };
-    paths.ensure_created()?;
-    let store = SqliteStore::open(&paths.db_path())?;
-    let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
 
     match cli.command {
-        Command::Account { action } => handle_account(&paths, &store, &secret_box, action)?,
-        Command::Category { action } => handle_category(&store, action)?,
-        Command::Jev { action } => handle_jev(&store, &secret_box, action)?,
-        Command::Schedule { action } => handle_schedule(&paths, &store, action)?,
-        Command::Run(args) => handle_run(&paths, &store, &secret_box, args)?,
+        Command::Account { action } => handle_account(&backend, action)?,
+        Command::Category { action } => handle_category(backend.store(), action)?,
+        Command::Jev { action } => handle_jev(&backend, action)?,
+        Command::Schedule { action } => {
+            let paths = backend
+                .local_paths()
+                .context("DynamoDB を使う場合、スケジューラへの登録には対応していません。")?;
+            handle_schedule(paths, backend.store(), action)?
+        }
+        Command::Run(args) => handle_run(&backend, args)?,
         Command::Log { action } => match action {
-            LogAction::Show(args) => handle_log(&store, args)?,
+            LogAction::Show(args) => handle_log(backend.store(), args)?,
         },
     }
 
     Ok(())
 }
 
-/// 振り分け処理と競合する操作の前に、ロックを取得する。
-fn acquire_lock(paths: &MailSentryPaths) -> Result<lock::LockGuard> {
-    match lock::acquire(&paths.lock_path()) {
-        Ok(guard) => Ok(guard),
-        Err(CoreError::LockHeld) => {
-            bail!("既に振り分け処理が実行中です (別プロセスがロックを保持しています)。")
-        }
-        Err(e) => Err(e.into()),
+/// `--upsert` の結果を表す文言。
+fn upsert_label(outcome: Upsert) -> &'static str {
+    match outcome {
+        Upsert::Created => "追加しました",
+        Upsert::Updated => "指定した内容に合わせました",
     }
 }
 
-fn handle_account(
-    paths: &MailSentryPaths,
-    store: &dyn Store,
-    secret_box: &SecretBox,
-    action: AccountAction,
-) -> Result<()> {
+fn handle_account(backend: &Backend, action: AccountAction) -> Result<()> {
+    let store = backend.store();
     match action {
         AccountAction::Add(args) => {
-            let password = match args.password {
-                Some(p) => p,
-                None => rpassword::prompt_password("IMAP パスワード: ")
-                    .context("パスワードの入力に失敗しました")?,
-            };
-            let secret_ref = secret_box.encrypt(&password)?;
-            store.insert_account(&NewAccount {
-                name: args.name.clone(),
+            let secret_ref =
+                backend.secret_ref(args.password, args.password_parameter, "IMAP パスワード")?;
+            let new = NewAccount {
+                name: args.name,
                 imap_host: args.host,
                 imap_port: args.port,
                 imap_use_tls: args.tls,
                 username: args.username,
                 secret_ref,
                 source_folder: args.source_folder,
-            })?;
-            println!("アカウント '{}' を追加しました", args.name);
+            };
+            let outcome = if args.upsert {
+                provision::upsert_account(store, &new)?
+            } else {
+                store.insert_account(&new)?;
+                Upsert::Created
+            };
+            println!("アカウント '{}' を{}", new.name, upsert_label(outcome));
         }
         AccountAction::List => {
             let list = store.list_accounts()?;
@@ -328,18 +363,25 @@ fn handle_account(
             }
         }
         AccountAction::Remove { name } => {
-            let _lock = acquire_lock(paths)?;
+            let _lock = backend.acquire_lock()?;
             let Some(deleted_logs) = store.delete_account(&name)? else {
                 bail!("アカウント '{name}' は見つかりませんでした");
             };
             println!("アカウント '{name}' を削除しました (分類ログ {deleted_logs} 件も削除)");
         }
-        AccountAction::MarkProcessed { name } => {
-            let _lock = acquire_lock(paths)?;
+        AccountAction::MarkProcessed {
+            name,
+            if_uninitialized,
+        } => {
+            let _lock = backend.acquire_lock()?;
             let account = store
                 .find_account(&name)?
                 .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
-            let summary = pipeline::mark_all_processed(store, secret_box, &account)?;
+            if if_uninitialized && account.uid_validity != 0 {
+                println!("アカウント '{name}' の処理状態は記録済みのため、何もしませんでした");
+                return Ok(());
+            }
+            let summary = pipeline::mark_all_processed(store, backend.secrets(), &account)?;
             println!(
                 "アカウント '{name}' の未処理メール {} 件を処理済みにしました (再試行の取り消し {} 件)",
                 summary.marked, summary.cleared_retries
@@ -349,7 +391,7 @@ fn handle_account(
             let account = store
                 .find_account(&name)?
                 .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
-            let password = secret_box.decrypt(&account.secret_ref)?;
+            let password = backend.secrets().resolve(&account.secret_ref)?;
             let imap_account = mailsentry_core::imap_client::ImapAccount {
                 host: account.imap_host.clone(),
                 port: account.imap_port,
@@ -380,15 +422,21 @@ fn handle_account(
 fn handle_category(store: &dyn Store, action: CategoryAction) -> Result<()> {
     match action {
         CategoryAction::Add(args) => {
-            store.insert_category(&NewCategory {
-                name: args.name.clone(),
+            let new = NewCategory {
+                name: args.name,
                 jev_instructions: Some(args.instructions),
                 target_folder: args.target_folder,
                 threshold: args.threshold,
                 priority: args.priority,
                 create_folder_if_missing: true,
-            })?;
-            println!("カテゴリ '{}' を追加しました", args.name);
+            };
+            let outcome = if args.upsert {
+                provision::upsert_category(store, &new)?
+            } else {
+                store.insert_category(&new)?;
+                Upsert::Created
+            };
+            println!("カテゴリ '{}' を{}", new.name, upsert_label(outcome));
         }
         CategoryAction::List => {
             let list = store.list_categories()?;
@@ -451,18 +499,22 @@ fn handle_preset(store: &dyn Store, action: PresetAction) -> Result<()> {
             let preset = presets::find(&args.id)
                 .ok_or_else(|| CoreError::PresetNotFound(args.id.clone()))?;
             let name = args.name.clone().unwrap_or_else(|| preset.id.to_string());
-            store.add_preset(
-                preset,
-                &presets::PresetOverrides {
-                    name: args.name,
-                    target_folder: args.target_folder,
-                    threshold: args.threshold,
-                    priority: args.priority,
-                },
-            )?;
+            let overrides = presets::PresetOverrides {
+                name: args.name,
+                target_folder: args.target_folder,
+                threshold: args.threshold,
+                priority: args.priority,
+            };
+            let outcome = if args.upsert {
+                provision::upsert_preset(store, preset, &overrides)?
+            } else {
+                store.add_preset(preset, &overrides)?;
+                Upsert::Created
+            };
             println!(
-                "プリセット '{}' からカテゴリ '{name}' を追加しました",
-                preset.id
+                "プリセット '{}' のカテゴリ '{name}' を{}",
+                preset.id,
+                upsert_label(outcome)
             );
         }
         PresetAction::Sync { force } => {
@@ -491,30 +543,26 @@ fn handle_preset(store: &dyn Store, action: PresetAction) -> Result<()> {
     Ok(())
 }
 
-fn handle_jev(store: &dyn Store, secret_box: &SecretBox, action: JevAction) -> Result<()> {
+fn handle_jev(backend: &Backend, action: JevAction) -> Result<()> {
+    let store = backend.store();
     match action {
         JevAction::SetKey(args) => {
-            let key = match args.key {
-                Some(k) => k,
-                None => rpassword::prompt_password("Jev API キー: ")
-                    .context("API キーの入力に失敗しました")?,
-            };
-            let encrypted = secret_box.encrypt(&key)?;
-            store.set_setting(JEV_API_KEY_SETTING, &encrypted)?;
+            let secret_ref = backend.secret_ref(args.key, args.key_parameter, "Jev API キー")?;
+            store.set_setting(JEV_API_KEY_SETTING, &secret_ref)?;
             println!("Jev API キーを保存しました");
         }
         JevAction::ShowKey => match store.get_setting(JEV_API_KEY_SETTING)? {
-            Some(encrypted) => {
-                let key = secret_box.decrypt(&encrypted)?;
+            Some(secret_ref) => {
+                let key = backend.secrets().resolve(&secret_ref)?;
                 println!("{}", mask(&key));
             }
             None => println!("Jev API キーは未設定です"),
         },
         JevAction::Test => {
-            let encrypted = store.get_setting(JEV_API_KEY_SETTING)?.context(
+            let secret_ref = store.get_setting(JEV_API_KEY_SETTING)?.context(
                 "Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。",
             )?;
-            let api_key = secret_box.decrypt(&encrypted)?;
+            let api_key = backend.secrets().resolve(&secret_ref)?;
             let classifier = JevClassifier::new(api_key);
 
             let state = EmailState {
@@ -602,19 +650,15 @@ fn handle_schedule(
     Ok(())
 }
 
-fn handle_run(
-    paths: &MailSentryPaths,
-    store: &dyn Store,
-    secret_box: &SecretBox,
-    args: RunArgs,
-) -> Result<()> {
+fn handle_run(backend: &Backend, args: RunArgs) -> Result<()> {
+    let store = backend.store();
     if !args.once {
         println!(
             "注: 常駐デーモンモードは提供していません。1回限りの実行 (--once 相当) を行います。"
         );
     }
 
-    let _lock = acquire_lock(paths)?;
+    let _lock = backend.acquire_lock()?;
 
     let target_accounts = match &args.account {
         Some(name) => {
@@ -636,15 +680,15 @@ fn handle_run(
         return Ok(());
     }
 
-    let jev_key_encrypted = store
+    let jev_key_ref = store
         .get_setting(JEV_API_KEY_SETTING)?
         .context("Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。")?;
-    let jev_api_key = secret_box.decrypt(&jev_key_encrypted)?;
+    let jev_api_key = backend.secrets().resolve(&jev_key_ref)?;
     let classifier = JevClassifier::new(jev_api_key);
 
     let summary = pipeline::run(
         store,
-        secret_box,
+        backend.secrets(),
         &target_accounts,
         &sorted_categories,
         &classifier,

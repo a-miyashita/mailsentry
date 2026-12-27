@@ -1,6 +1,6 @@
 //! 設定・処理状態・ログの保存先の抽象化 (docs/adrs/0005-store-abstraction.md)。
 //!
-//! ローカル実行では [`SqliteStore`] を使う。`dynamodb` feature を有効にすると、
+//! ローカル実行では [`SqliteStore`] を使う。`aws` feature を有効にすると、
 //! DynamoDB に保存する `DynamoDbStore` も使える (docs/specs/08-dynamodb-store.md)。
 
 use std::path::Path;
@@ -9,7 +9,8 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::{
-    Account, Category, CategoryUpdate, LogEntry, NewAccount, NewCategory, NewLogEntry, RetryEntry,
+    Account, AccountUpdate, Category, CategoryUpdate, LogEntry, NewAccount, NewCategory,
+    NewLogEntry, RetryEntry,
 };
 use crate::presets::{self, Preset, PresetOverrides, SyncOutcome};
 use crate::processed::{self, ProcessedRanges};
@@ -25,6 +26,8 @@ pub trait Store {
     /// 有効なアカウントを名前順で返す。
     fn list_enabled_accounts(&self) -> Result<Vec<Account>>;
     fn find_account(&self, name: &str) -> Result<Option<Account>>;
+    /// 更新した件数を返す (該当が無ければ 0)。
+    fn update_account(&self, name: &str, patch: &AccountUpdate) -> Result<usize>;
     /// アカウントを、処理状態・分類ログとともに削除する。削除したログの件数を返す
     /// (該当するアカウントが無ければ `None`)。
     fn delete_account(&self, name: &str) -> Result<Option<usize>>;
@@ -115,6 +118,10 @@ impl Store for SqliteStore {
 
     fn find_account(&self, name: &str) -> Result<Option<Account>> {
         accounts::find_by_name(&self.conn, name)
+    }
+
+    fn update_account(&self, name: &str, patch: &AccountUpdate) -> Result<usize> {
+        accounts::update(&self.conn, name, patch)
     }
 
     fn delete_account(&self, name: &str) -> Result<Option<usize>> {
