@@ -2,6 +2,9 @@
 name = "mailsentry-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "MailSentry の共通ライブラリ (設定ストア・IMAP/Jev 連携・振り分けロジック)"
 
 [dependencies]

@@ -2,6 +2,9 @@
 name = "mailsentry-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "MailSentry 設定プログラム (CUI)"
 
 [[bin]]

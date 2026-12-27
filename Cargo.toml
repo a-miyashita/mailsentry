@@ -10,6 +10,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/a-miyashita/mailsentry"
+# crates.io には登録しない (配布は GitHub Releases で行う)。
+publish = false
 
 [workspace.dependencies]
 # SQLite を静的リンクで埋め込む (docs/adrs/0001-storage-engine.md)
