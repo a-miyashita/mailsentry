@@ -58,9 +58,8 @@ pub fn set_enabled(conn: &Connection, name: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// 現在の UIDVALIDITY を記録する。変化したときは呼び出し側が
-/// [`crate::processed::clear`] で処理済み区間も破棄すること
-/// (UID の番号体系が変わるため、以前の区間は意味を失う)。
+/// 現在の UIDVALIDITY を記録する。変化したときは処理済み区間も同時に
+/// 置き換えること (UID の番号体系が変わるため、以前の区間は意味を失う)。
 pub fn update_uid_validity(conn: &Connection, account_id: i64, uid_validity: i64) -> Result<()> {
     conn.execute(
         "UPDATE accounts

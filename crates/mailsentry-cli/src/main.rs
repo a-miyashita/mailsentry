@@ -13,11 +13,7 @@ use mailsentry_core::jev_client::{
 };
 use mailsentry_core::models::{NewAccount, NewCategory};
 use mailsentry_core::secret::SecretBox;
-use mailsentry_core::{
-    accounts, categories, db, lock, log as mail_log, pipeline, presets, settings, CoreError,
-    MailSentryPaths,
-};
-use rusqlite::Connection;
+use mailsentry_core::{lock, pipeline, presets, CoreError, MailSentryPaths, SqliteStore, Store};
 
 const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
 
@@ -257,24 +253,24 @@ fn main() -> Result<()> {
         None => MailSentryPaths::resolve()?,
     };
     paths.ensure_created()?;
-    let conn = db::open(&paths.db_path())?;
+    let store = SqliteStore::open(&paths.db_path())?;
     let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
 
     match cli.command {
-        Command::Account { action } => handle_account(&conn, &secret_box, action)?,
-        Command::Category { action } => handle_category(&conn, action)?,
-        Command::Jev { action } => handle_jev(&conn, &secret_box, action)?,
-        Command::Schedule { action } => handle_schedule(&paths, &conn, action)?,
-        Command::Run(args) => handle_run(&paths, &conn, &secret_box, args)?,
+        Command::Account { action } => handle_account(&store, &secret_box, action)?,
+        Command::Category { action } => handle_category(&store, action)?,
+        Command::Jev { action } => handle_jev(&store, &secret_box, action)?,
+        Command::Schedule { action } => handle_schedule(&paths, &store, action)?,
+        Command::Run(args) => handle_run(&paths, &store, &secret_box, args)?,
         Command::Log { action } => match action {
-            LogAction::Show(args) => handle_log(&conn, args)?,
+            LogAction::Show(args) => handle_log(&store, args)?,
         },
     }
 
     Ok(())
 }
 
-fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountAction) -> Result<()> {
+fn handle_account(store: &dyn Store, secret_box: &SecretBox, action: AccountAction) -> Result<()> {
     match action {
         AccountAction::Add(args) => {
             let password = match args.password {
@@ -283,22 +279,19 @@ fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountActi
                     .context("パスワードの入力に失敗しました")?,
             };
             let secret_ref = secret_box.encrypt(&password)?;
-            let id = accounts::insert(
-                conn,
-                &NewAccount {
-                    name: args.name.clone(),
-                    imap_host: args.host,
-                    imap_port: args.port,
-                    imap_use_tls: args.tls,
-                    username: args.username,
-                    secret_ref,
-                    source_folder: args.source_folder,
-                },
-            )?;
+            let id = store.insert_account(&NewAccount {
+                name: args.name.clone(),
+                imap_host: args.host,
+                imap_port: args.port,
+                imap_use_tls: args.tls,
+                username: args.username,
+                secret_ref,
+                source_folder: args.source_folder,
+            })?;
             println!("アカウント '{}' を追加しました (id={id})", args.name);
         }
         AccountAction::List => {
-            let list = accounts::list(conn)?;
+            let list = store.list_accounts()?;
             if list.is_empty() {
                 println!("登録されているアカウントはありません。");
             }
@@ -316,14 +309,15 @@ fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountActi
             }
         }
         AccountAction::Remove { name } => {
-            let deleted = accounts::delete_by_name(conn, &name)?;
+            let deleted = store.delete_account(&name)?;
             if deleted == 0 {
                 bail!("アカウント '{name}' は見つかりませんでした");
             }
             println!("アカウント '{name}' を削除しました");
         }
         AccountAction::Test { name } => {
-            let account = accounts::find_by_name(conn, &name)?
+            let account = store
+                .find_account(&name)?
                 .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
             let password = secret_box.decrypt(&account.secret_ref)?;
             let imap_account = mailsentry_core::imap_client::ImapAccount {
@@ -353,24 +347,21 @@ fn handle_account(conn: &Connection, secret_box: &SecretBox, action: AccountActi
     Ok(())
 }
 
-fn handle_category(conn: &Connection, action: CategoryAction) -> Result<()> {
+fn handle_category(store: &dyn Store, action: CategoryAction) -> Result<()> {
     match action {
         CategoryAction::Add(args) => {
-            let id = categories::insert(
-                conn,
-                &NewCategory {
-                    name: args.name.clone(),
-                    jev_instructions: Some(args.instructions),
-                    target_folder: args.target_folder,
-                    threshold: args.threshold,
-                    priority: args.priority,
-                    create_folder_if_missing: true,
-                },
-            )?;
+            let id = store.insert_category(&NewCategory {
+                name: args.name.clone(),
+                jev_instructions: Some(args.instructions),
+                target_folder: args.target_folder,
+                threshold: args.threshold,
+                priority: args.priority,
+                create_folder_if_missing: true,
+            })?;
             println!("カテゴリ '{}' を追加しました (id={id})", args.name);
         }
         CategoryAction::List => {
-            let list = categories::list(conn)?;
+            let list = store.list_categories()?;
             if list.is_empty() {
                 println!("登録されているカテゴリはありません。");
             }
@@ -389,30 +380,30 @@ fn handle_category(conn: &Connection, action: CategoryAction) -> Result<()> {
                 priority: args.priority,
                 create_folder_if_missing: None,
             };
-            let affected = categories::update(conn, &args.name, &patch)?;
+            let affected = store.update_category(&args.name, &patch)?;
             if affected == 0 {
                 bail!("カテゴリ '{}' は見つかりませんでした", args.name);
             }
             if args.enable {
-                categories::set_enabled(conn, &args.name, true)?;
+                store.set_category_enabled(&args.name, true)?;
             } else if args.disable {
-                categories::set_enabled(conn, &args.name, false)?;
+                store.set_category_enabled(&args.name, false)?;
             }
             println!("カテゴリ '{}' を更新しました", args.name);
         }
         CategoryAction::Remove { name } => {
-            let deleted = categories::delete_by_name(conn, &name)?;
+            let deleted = store.delete_category(&name)?;
             if deleted == 0 {
                 bail!("カテゴリ '{name}' は見つかりませんでした");
             }
             println!("カテゴリ '{name}' を削除しました");
         }
-        CategoryAction::Preset { action } => handle_preset(conn, action)?,
+        CategoryAction::Preset { action } => handle_preset(store, action)?,
     }
     Ok(())
 }
 
-fn handle_preset(conn: &Connection, action: PresetAction) -> Result<()> {
+fn handle_preset(store: &dyn Store, action: PresetAction) -> Result<()> {
     match action {
         PresetAction::List => {
             for p in presets::PRESETS {
@@ -430,8 +421,7 @@ fn handle_preset(conn: &Connection, action: PresetAction) -> Result<()> {
             let preset = presets::find(&args.id)
                 .ok_or_else(|| CoreError::PresetNotFound(args.id.clone()))?;
             let name = args.name.clone().unwrap_or_else(|| preset.id.to_string());
-            presets::add(
-                conn,
+            store.add_preset(
                 preset,
                 &presets::PresetOverrides {
                     name: args.name,
@@ -446,7 +436,7 @@ fn handle_preset(conn: &Connection, action: PresetAction) -> Result<()> {
             );
         }
         PresetAction::Sync { force } => {
-            let outcomes = presets::sync(conn, force)?;
+            let outcomes = store.sync_presets(force)?;
             if outcomes.is_empty() {
                 println!("プリセット由来のカテゴリはありません。");
             }
@@ -471,7 +461,7 @@ fn handle_preset(conn: &Connection, action: PresetAction) -> Result<()> {
     Ok(())
 }
 
-fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> Result<()> {
+fn handle_jev(store: &dyn Store, secret_box: &SecretBox, action: JevAction) -> Result<()> {
     match action {
         JevAction::SetKey(args) => {
             let key = match args.key {
@@ -480,10 +470,10 @@ fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> R
                     .context("API キーの入力に失敗しました")?,
             };
             let encrypted = secret_box.encrypt(&key)?;
-            settings::set(conn, JEV_API_KEY_SETTING, &encrypted)?;
+            store.set_setting(JEV_API_KEY_SETTING, &encrypted)?;
             println!("Jev API キーを保存しました");
         }
-        JevAction::ShowKey => match settings::get(conn, JEV_API_KEY_SETTING)? {
+        JevAction::ShowKey => match store.get_setting(JEV_API_KEY_SETTING)? {
             Some(encrypted) => {
                 let key = secret_box.decrypt(&encrypted)?;
                 println!("{}", mask(&key));
@@ -491,7 +481,7 @@ fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> R
             None => println!("Jev API キーは未設定です"),
         },
         JevAction::Test => {
-            let encrypted = settings::get(conn, JEV_API_KEY_SETTING)?.context(
+            let encrypted = store.get_setting(JEV_API_KEY_SETTING)?.context(
                 "Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。",
             )?;
             let api_key = secret_box.decrypt(&encrypted)?;
@@ -521,7 +511,7 @@ fn handle_jev(conn: &Connection, secret_box: &SecretBox, action: JevAction) -> R
 
 fn handle_schedule(
     paths: &MailSentryPaths,
-    conn: &Connection,
+    store: &dyn Store,
     action: ScheduleAction,
 ) -> Result<()> {
     match action {
@@ -532,7 +522,8 @@ fn handle_schedule(
             };
             let interval_minutes = match args.interval_minutes {
                 Some(v) => v,
-                None => settings::get(conn, "poll_interval_minutes")?
+                None => store
+                    .get_setting("poll_interval_minutes")?
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(scheduler::default_interval_minutes),
             };
@@ -583,7 +574,7 @@ fn handle_schedule(
 
 fn handle_run(
     paths: &MailSentryPaths,
-    conn: &Connection,
+    store: &dyn Store,
     secret_box: &SecretBox,
     args: RunArgs,
 ) -> Result<()> {
@@ -603,30 +594,32 @@ fn handle_run(
 
     let target_accounts = match &args.account {
         Some(name) => {
-            let account = accounts::find_by_name(conn, name)?
+            let account = store
+                .find_account(name)?
                 .with_context(|| format!("アカウント '{name}' が見つかりません"))?;
             vec![account]
         }
-        None => accounts::list_enabled(conn)?,
+        None => store.list_enabled_accounts()?,
     };
     if target_accounts.is_empty() {
         println!("処理対象の有効なアカウントがありません。");
         return Ok(());
     }
 
-    let sorted_categories = categories::list_enabled_by_priority(conn)?;
+    let sorted_categories = store.list_enabled_categories()?;
     if sorted_categories.is_empty() {
         println!("有効なカテゴリが登録されていません。`mailsentry-cli category add` で追加してください。");
         return Ok(());
     }
 
-    let jev_key_encrypted = settings::get(conn, JEV_API_KEY_SETTING)?
+    let jev_key_encrypted = store
+        .get_setting(JEV_API_KEY_SETTING)?
         .context("Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。")?;
     let jev_api_key = secret_box.decrypt(&jev_key_encrypted)?;
     let classifier = JevClassifier::new(jev_api_key);
 
     let summary = pipeline::run(
-        conn,
+        store,
         secret_box,
         &target_accounts,
         &sorted_categories,
@@ -647,16 +640,16 @@ fn handle_run(
     Ok(())
 }
 
-fn handle_log(conn: &Connection, args: LogArgs) -> Result<()> {
-    let account_id = match &args.account {
+fn handle_log(store: &dyn Store, args: LogArgs) -> Result<()> {
+    let account = match &args.account {
         Some(name) => Some(
-            accounts::find_by_name(conn, name)?
-                .with_context(|| format!("アカウント '{name}' が見つかりません"))?
-                .id,
+            store
+                .find_account(name)?
+                .with_context(|| format!("アカウント '{name}' が見つかりません"))?,
         ),
         None => None,
     };
-    let entries = mail_log::list_recent(conn, account_id, args.limit)?;
+    let entries = store.list_recent_logs(account.as_ref(), args.limit)?;
     if entries.is_empty() {
         println!("ログはまだありません。");
     }

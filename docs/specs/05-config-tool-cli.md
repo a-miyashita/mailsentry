@@ -15,7 +15,7 @@ mailsentry-cli category add             # カテゴリ追加 (名前/説明/し�
 mailsentry-cli category list
 mailsentry-cli category edit <name>
 mailsentry-cli category remove <name>
-mailsentry-cli category preset list     # 組み込みプリセットの一覧 (ADR-0005)
+mailsentry-cli category preset list     # 組み込みプリセットの一覧 (ADR-0006)
 mailsentry-cli category preset add <id> [--name N] [--target-folder F] [--threshold T] [--priority P]
 mailsentry-cli category preset sync [--force]   # 未編集のプリセット由来カテゴリの指示文を最新化
 
@@ -38,7 +38,7 @@ mailsentry-cli log show [--account <name>] [--limit N]
 
 - `~/.mailsentry` が存在しない場合は作成し、DB を初期化 (マイグレーション適用)。
 - 既定カテゴリの自動投入は現状行わない。`category preset add spam` で `spam`
-  プリセットを追加する (ADR-0005)。フォルダ名の提案・確認を伴う対話的な
+  プリセットを追加する (ADR-0006)。フォルダ名の提案・確認を伴う対話的な
   自動投入は未実装。
 
 ## 3. 入力バリデーション
@@ -72,8 +72,9 @@ mailsentry-cli log show [--account <name>] [--limit N]
   処理済みの分は再度 Jev に問い合わせない。
 - **`--limit` なしとの併用:** 通常実行 (昇順で未処理を全件処理) も同じ区間集合を
   参照するので、`--limit` 実行の途中で混ぜても、処理済みの分を再判定しない。
-- 分類・移動でエラーが起きたメールは未処理のまま残り、次回の候補に入る
-  (そのアカウントの処理はそこで打ち切る)。
+- 分類・移動でエラーが起きたメールは再試行待ちに記録し、次のメールへ進む。
+  再試行は次回の実行の最初に行い、**N 件には数えない**。障害とみなして打ち切る
+  条件は [03-classification-jev.md](03-classification-jev.md) #4 を参照。
 - 実装の詳細・状態遷移は `mailsentry-core::pipeline` モジュールのコメントを
   参照。
 

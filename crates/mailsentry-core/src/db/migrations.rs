@@ -32,6 +32,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "category_presets",
         sql: include_str!("migrations/0004_category_presets.sql"),
     },
+    Migration {
+        version: 5,
+        name: "message_retries",
+        sql: include_str!("migrations/0005_message_retries.sql"),
+    },
 ];
 
 /// 未適用のマイグレーションを順番に適用する。既に適用済みのものはスキップする。
@@ -98,6 +103,7 @@ mod tests {
             "settings",
             "classification_log",
             "processed_ranges",
+            "message_retries",
         ] {
             let exists: bool = conn
                 .query_row(
@@ -108,6 +114,23 @@ mod tests {
                 .unwrap();
             assert!(exists, "table {table} should exist");
         }
+    }
+
+    /// バージョン 4 まで適用済みの既存 DB にも、`message_retries` が追加されること。
+    #[test]
+    fn upgrades_database_already_at_version_4() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_all(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE message_retries; DELETE FROM schema_migrations WHERE version = 5;",
+        )
+        .unwrap();
+
+        apply_all(&conn).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM message_retries", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
     }
 
     /// 旧スキーマ (last_uid / scan_*) の DB を新スキーマへ移行しても、処理済みの

@@ -21,6 +21,9 @@ mailsentry/
 |---|---|
 | `config` | `~/.mailsentry` ディレクトリの解決・作成、DB 接続の確立 |
 | `db` | スキーマ定義・マイグレーション・CRUD (アカウント/カテゴリ/設定/ログ) |
+| `store` | 保存先の抽象化 (`Store` trait) と SQLite 実装。sorter・cli・`pipeline` は
+  これを通して読み書きする ([ADR-0005](../adrs/0005-store-abstraction.md)) |
+| `mime` | メールの MIME・文字コードをデコードし、分類用テキストへ正規化する |
 | `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。バックエンドは
   未確定事項 Q3 の結論により決定 |
 | `imap_client` | IMAP 接続、フォルダ一覧取得、未処理メール取得、MOVE 操作 |
@@ -43,7 +46,7 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
         ▼
    for each 有効なアカウント:
         │ 3. IMAP 接続 (TLS)
-        │ 4. 前回処理位置(UID)以降の未処理メールを取得
+        │ 4. 前回失敗したメールと、処理済み UID 区間に含まれない未処理メールを取得
         ▼
    for each メール:
         │ 5. ヘッダー+本文を正規化・(必要なら)トークン数に収まるよう要約/切詰め
@@ -52,8 +55,7 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
         │ 8. 優先順位に基づき移動先フォルダを1つ決定 (Q5)
         │ 9. IMAP MOVE 実行 (フォルダが無ければ作成)
         │ 10. classification_log に結果を記録
-        ▼
-        │ 11. アカウントごとの処理済み UID 区間を更新
+        │ 11. 処理済み UID 区間を更新 (1通ごと)
         ▼
 [ロックファイル解放・終了コード返却]
 ```

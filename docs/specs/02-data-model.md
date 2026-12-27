@@ -25,7 +25,7 @@
   パスワードへの参照 (実体は暗号文そのもの、または暗号文を指すID)。詳細は
   [ADR-0003](../adrs/0003-secret-storage.md) |
 | source_folder | TEXT | 走査対象フォルダ (既定 `INBOX`) |
-| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は処理済み区間 `processed_ranges` を破棄して最初からやり直す) |
+| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は `processed_ranges` と `message_retries` を破棄して最初からやり直す) |
 | enabled | INTEGER (bool) | 有効/無効フラグ |
 | created_at / updated_at | TEXT | |
 
@@ -66,14 +66,14 @@
   優先順位順の排他的振り分けを採用、確定済み) |
 | create_folder_if_missing | INTEGER (bool) | 対象フォルダが無い場合に自動作成するか |
 | enabled | INTEGER (bool) | |
-| preset_id | TEXT | 由来のプリセット ID (自作カテゴリは NULL)。[ADR-0005](../adrs/0005-category-presets.md) |
+| preset_id | TEXT | 由来のプリセット ID (自作カテゴリは NULL)。[ADR-0006](../adrs/0006-category-presets.md) |
 | preset_instructions | TEXT | プリセットから最後に適用した指示文。`jev_instructions` と一致すれば未編集とみなす |
 | created_at / updated_at | TEXT | |
 
 カテゴリは固定セットではなく、ユーザーが CLI (`category add/edit/remove`) から
 自由に追加・編集・削除できる可変リストとする(確定要件)。`spam` などの
 よくあるカテゴリは、検証済みの指示文つきのプリセットとして同梱し、
-`category preset add` で追加できる (ADR-0005)。
+`category preset add` で追加できる (ADR-0006)。
 
 ## 4. `settings` — グローバル設定 (Key-Value)
 
@@ -105,13 +105,28 @@
 | error_message | TEXT NULL | |
 | processed_at | TEXT | ISO8601 |
 
-## 6. インデックス方針
+## 6. `message_retries` — 再試行待ちのメール
+
+分類または移動に失敗したメール (マイグレーション 0005)。`processed_ranges` では
+処理済みとして扱い、再試行はこのテーブルだけで管理する。成功するか、諦めるか、元のフォルダから
+なくなった時点で削除する。UIDVALIDITY が変化した場合はすべて破棄する。
+扱いの詳細は [03-classification-jev.md](03-classification-jev.md) #4。
+
+| カラム | 型 | 説明 |
+|---|---|---|
+| account_id | INTEGER FK → accounts.id | 主キーの一部。アカウント削除時に連動して削除 |
+| message_uid | INTEGER | 主キーの一部 |
+| attempts | INTEGER | 失敗した回数 |
+| first_failed_at | INTEGER | 最初に失敗した時刻 (UNIX 時刻、秒) |
+| last_error | TEXT | 直近のエラー内容 |
+
+## 7. インデックス方針
 
 - `classification_log(account_id, processed_at)` に複合インデックス (ログ一覧表示用)
 - `accounts(enabled)`, `categories(enabled, priority)` に部分インデックスまたは
   通常インデックス
 
-## 7. ファイル権限
+## 8. ファイル権限
 
 - `~/.mailsentry` ディレクトリは作成時に Linux では `0700`、Windows では
   ユーザープロファイル配下の既定 ACL (他ユーザー非アクセス) に依存する。

@@ -11,9 +11,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use mailsentry_core::jev_client::JevClassifier;
 use mailsentry_core::secret::SecretBox;
-use mailsentry_core::{
-    accounts, categories, db, lock, pipeline, settings, CoreError, MailSentryPaths,
-};
+use mailsentry_core::{lock, pipeline, CoreError, MailSentryPaths, SqliteStore, Store};
 
 const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
 /// sysexits.h の `EX_TEMPFAIL` (一時的に処理不可) 相当。
@@ -54,11 +52,12 @@ fn main() -> Result<()> {
         Err(e) => return Err(e).context("ロックファイルの取得に失敗しました"),
     };
 
-    let conn = db::open(&paths.db_path())?;
+    let store = SqliteStore::open(&paths.db_path())?;
     let secret_box = SecretBox::load_or_create(&paths.secret_key_path())?;
 
-    let target_accounts =
-        accounts::list_enabled(&conn).context("アカウント一覧の取得に失敗しました")?;
+    let target_accounts = store
+        .list_enabled_accounts()
+        .context("アカウント一覧の取得に失敗しました")?;
     if target_accounts.is_empty() {
         println!(
             "有効な IMAP アカウントが登録されていません。\
@@ -67,8 +66,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let sorted_categories =
-        categories::list_enabled_by_priority(&conn).context("カテゴリ一覧の取得に失敗しました")?;
+    let sorted_categories = store
+        .list_enabled_categories()
+        .context("カテゴリ一覧の取得に失敗しました")?;
     if sorted_categories.is_empty() {
         println!(
             "有効なカテゴリが登録されていません。`mailsentry-cli category add` で追加してください。"
@@ -76,14 +76,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let jev_key_encrypted = settings::get(&conn, JEV_API_KEY_SETTING)
+    let jev_key_encrypted = store
+        .get_setting(JEV_API_KEY_SETTING)
         .context("Jev API キー設定の取得に失敗しました")?
         .context("Jev API キーが未設定です。`mailsentry-cli jev set-key` で設定してください。")?;
     let jev_api_key = secret_box.decrypt(&jev_key_encrypted)?;
     let classifier = JevClassifier::new(jev_api_key);
 
     let summary = pipeline::run(
-        &conn,
+        &store,
         &secret_box,
         &target_accounts,
         &sorted_categories,

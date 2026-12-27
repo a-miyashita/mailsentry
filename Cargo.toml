@@ -30,6 +30,8 @@ imap = { version = "2", default-features = false }
 # imap crate が Envelope/Address 型をこのクレートに委譲しているため、
 # 型注釈のために直接依存する (imap 2.4.1 は imap-proto 0.10 系を使用)。
 imap-proto = "0.10"
+# MIME 構造・文字コード (ISO-2022-JP / Shift_JIS 等) のデコード。純 Rust 実装。
+mail-parser = { version = "1", features = ["full_encoding"] }
 rustls = "0.21"
 rustls-native-certs = "0.6"
 # Jev API 呼び出し (docs/specs/03-classification-jev.md)。ここでも native-tls
@@ -42,6 +44,3 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Jev へ渡す前のメール整形 (MIME 構造・RFC 2047 ヘッダー・各種文字コード・
-# HTML→テキスト変換)。純 Rust 実装で、C ライブラリへの依存を持ち込まない。
-mail-parser = { version = "0.11", features = ["full_encoding"] }

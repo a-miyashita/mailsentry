@@ -72,25 +72,20 @@ pub fn load(conn: &Connection, account_id: i64) -> Result<ProcessedRanges> {
     Ok(ranges)
 }
 
-/// アカウントの処理済み区間を `ranges` の内容で置き換える (トランザクション内)。
+/// アカウントの処理済み区間を `ranges` の内容で置き換える。複数の文を実行する
+/// ため、呼び出し側でトランザクションを開始しておくこと。
 pub fn save(conn: &Connection, account_id: i64, ranges: &ProcessedRanges) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM processed_ranges WHERE account_id = ?1",
         params![account_id],
     )?;
     for &(lo, hi) in ranges.as_slice() {
-        tx.execute(
+        conn.execute(
             "INSERT INTO processed_ranges (account_id, lo, hi) VALUES (?1, ?2, ?3)",
             params![account_id, lo, hi],
         )?;
     }
-    tx.commit()?;
     Ok(())
-}
-
-pub fn clear(conn: &Connection, account_id: i64) -> Result<()> {
-    save(conn, account_id, &ProcessedRanges::default())
 }
 
 #[cfg(test)]
@@ -166,7 +161,7 @@ mod tests {
         save(&conn, id, &r2).unwrap();
         assert_eq!(load(&conn, id).unwrap(), r2);
 
-        clear(&conn, id).unwrap();
+        save(&conn, id, &ProcessedRanges::default()).unwrap();
         assert!(load(&conn, id).unwrap().as_slice().is_empty());
     }
 }

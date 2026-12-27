@@ -10,14 +10,14 @@
 //! アカウントごとに「処理済み UID の区間集合」([`crate::processed`]) を持ち、
 //! 1回の実行は次の手順で進む。
 //!
-//! 1. サーバーから UID の一覧だけを取得する (本文は取らない)。
-//! 2. 処理済み区間に含まれない UID を「候補」とする。
+//! 1. 前回までに失敗したメールを再試行する (`--limit` の件数には数えない)。
+//! 2. サーバーから UID の一覧だけを取得し (本文は取らない)、処理済み区間に
+//!    含まれない UID を「候補」とする。
 //! 3. `--limit` なしなら候補を昇順に全件、`--limit N` ありなら候補のうち
 //!    **UID の大きい方 (新しい方) から N 件** を、その順 (降順) で処理対象に選ぶ。
 //! 4. 選んだ分の本文だけを取得し、分類・振り分け・ログ記録を順に行う。
-//!    エラーが起きたらそのアカウントの処理はそこで打ち切る (エラーになった
-//!    メールは未処理のまま残り、次回の候補に入る)。
-//! 5. 完了した分を処理済み区間に加える (dry-run では何も保存しない)。
+//!    1通終えるごとに処理済み区間を保存する (途中で強制終了しても処理済み分を
+//!    失わない)。dry-run では何も保存しない。
 //!
 //! 処理済みかどうかは UID の集合だけで決まるので、`--limit` の有無・大きさを
 //! 実行ごとに変えても、途中で新着が届いても、もれなく・だぶりなく処理される。
@@ -35,21 +35,42 @@
 //! `[floor + 1, その最大 UID]` を記録する (`floor` は 1 から途切れなく処理済みの
 //! 末尾)。候補を全部処理し終えた場合は、端を `floor + 1` / 最大 UID まで
 //! 広げる。UIDVALIDITY が変化した場合は、以前の区間を捨てて最初からやり直す。
+//!
+//! # 失敗の扱い
+//!
+//! 1通の失敗で後続のメールを止めない。失敗したメールは再試行待ち
+//! (`message_retries`) に記録し、処理済み区間に加えて先へ進む。以後は
+//! 再試行待ちだけで管理する。ただし、次の場合は障害とみなしてそのアカウントの
+//! 処理を打ち切る。
+//!
+//! - API キー不正・レート制限: どのメールでも失敗するため、すぐ打ち切る。
+//!   そのメールは失敗回数に数えず、未処理のまま残す。
+//! - 連続 [`MAX_CONSECUTIVE_FAILURES`] 件の失敗: Jev や IMAP の障害とみなす。
+//!   再試行の時点で既にこの状態なら、新着は1通だけ試し、それも失敗すれば
+//!   記録せずに終える (障害が長引いても再試行待ちを増やさないため)。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
-
-use crate::email_text::build_email_state;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::imap_client::{self, FetchedMessage, ImapAccount, ImapConnection, MailboxInfo};
 use crate::jev_client::{ClassificationAnswer, ClassificationQuestion, EmailClassifier};
-use crate::models::{Account, Category, NewLogEntry};
-use crate::processed::{self, ProcessedRanges};
+use crate::mime;
+use crate::models::{Account, Category, NewLogEntry, RetryEntry};
+use crate::processed::ProcessedRanges;
 use crate::secret::SecretBox;
 use crate::sorting::{self, ResolvedCategory};
-use crate::{accounts, log as mail_log};
+use crate::store::Store;
+
+/// これだけ連続で失敗したら、個々のメールではなくサービス側の障害とみなす。
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// 再試行を諦める条件。回数と経過時間の両方を満たすまで続ける
+/// (実行間隔が短くても、数時間程度の障害で諦めないようにするため)。
+const MAX_ATTEMPTS: u32 = 5;
+const MIN_RETRY_PERIOD_SECS: i64 = 24 * 60 * 60;
 
 /// 1回の実行 (`run`) 全体の集計。
 #[derive(Debug, Default, Clone, Copy)]
@@ -98,7 +119,7 @@ pub fn build_questions(categories: &[Category]) -> Vec<ClassificationQuestion> {
 /// 複数アカウントを順に処理する。1アカウントでの失敗は他アカウントの処理を
 /// 妨げない (エラーはログ出力のうえ summary に集計される)。
 pub fn run(
-    conn: &Connection,
+    store: &dyn Store,
     secret_box: &SecretBox,
     target_accounts: &[Account],
     categories: &[Category],
@@ -117,7 +138,7 @@ pub fn run(
     let mut summary = PipelineSummary::default();
 
     for account in target_accounts {
-        match process_account(conn, secret_box, account, &ctx) {
+        match process_account(store, secret_box, account, &ctx) {
             Ok(account_summary) => summary.merge(account_summary),
             Err(e) => {
                 eprintln!(
@@ -133,7 +154,7 @@ pub fn run(
 }
 
 fn process_account(
-    conn: &Connection,
+    store: &dyn Store,
     secret_box: &SecretBox,
     account: &Account,
     ctx: &ClassificationContext<'_>,
@@ -149,7 +170,7 @@ fn process_account(
     let mut imap_conn = imap_client::connect(&imap_account)?;
     let mailbox = imap_conn.select(&account.source_folder)?;
 
-    let summary = process_selected_account(conn, &mut imap_conn, mailbox, account, ctx)?;
+    let summary = process_selected_account(store, &mut imap_conn, mailbox, account, ctx)?;
 
     imap_conn.logout()?;
     Ok(summary)
@@ -160,7 +181,7 @@ fn process_account(
 /// 汎用化してあるのは、テストで TLS を介さない fake サーバー接続を使えるように
 /// するため (`crate::imap_client::test_support` 参照)。
 pub(crate) fn process_selected_account<T: Read + Write>(
-    conn: &Connection,
+    store: &dyn Store,
     imap_conn: &mut ImapConnection<T>,
     mailbox: MailboxInfo,
     account: &Account,
@@ -168,92 +189,285 @@ pub(crate) fn process_selected_account<T: Read + Write>(
 ) -> Result<PipelineSummary> {
     let uid_validity_changed =
         account.uid_validity != 0 && account.uid_validity != mailbox.uid_validity as i64;
-    let mut ranges = if uid_validity_changed {
+    let ranges = if uid_validity_changed {
         eprintln!(
             "アカウント '{}': UIDVALIDITY が変化しました ({} -> {})。最初から再走査します。",
             account.name, account.uid_validity, mailbox.uid_validity
         );
         ProcessedRanges::default()
     } else {
-        processed::load(conn, account.id)?
-    };
-    let floor = ranges.floor();
-
-    // 1〜2. UID の一覧だけ取得し、処理済み区間に含まれないものを候補にする (昇順)。
-    let all_uids = imap_conn.list_uids_since(floor)?;
-    let max_uid = all_uids.last().copied();
-    let candidates: Vec<u32> = all_uids
-        .into_iter()
-        .filter(|&uid| !ranges.contains(uid))
-        .collect();
-
-    // 3. 処理対象と処理順を決める。
-    let selected: Vec<u32> = match ctx.limit {
-        Some(limit) => {
-            println!(
-                "アカウント '{}': 未処理 {} 件中、新しい方から {} 件を処理します。",
-                account.name,
-                candidates.len(),
-                limit.min(candidates.len())
-            );
-            candidates.iter().rev().take(limit).copied().collect()
-        }
-        None => {
-            println!(
-                "アカウント '{}': {} 件の未処理メールを処理します。",
-                account.name,
-                candidates.len()
-            );
-            candidates.clone()
-        }
+        store.load_progress(account)?
     };
 
-    // 4. 選んだ分だけ本文を取得して、順に処理する。
-    let mut fetched: HashMap<u32, FetchedMessage> = imap_conn
-        .fetch_messages(&selected)?
-        .into_iter()
-        .map(|m| (m.uid, m))
-        .collect();
+    let mut session = AccountSession {
+        store,
+        imap_conn,
+        account,
+        uid_validity: mailbox.uid_validity as i64,
+        ctx,
+        ranges,
+        summary: PipelineSummary::default(),
+        consecutive_failures: 0,
+    };
 
-    let mut summary = PipelineSummary::default();
-    // 処理順の先頭から連続して完了した件数。
-    let mut completed = 0usize;
-    for uid in &selected {
-        // 一覧取得から本文取得までの間に消えたメールは、もう処理する対象がない。
-        let Some(message) = fetched.remove(uid) else {
-            completed += 1;
-            continue;
-        };
-        match handle_message(conn, imap_conn, account, ctx, &message)? {
-            MessageOutcome::Moved => {
-                summary.moved += 1;
-                completed += 1;
+    if uid_validity_changed && !ctx.dry_run {
+        store.delete_all_retries(account)?;
+    }
+    session.save_progress()?;
+
+    if !uid_validity_changed && session.retry_failed_messages()?.is_break() {
+        return Ok(session.summary);
+    }
+    session.process_new_messages()?;
+    Ok(session.summary)
+}
+
+/// 1通の処理結果。
+enum Outcome {
+    /// 移動、または対象外と判定した。
+    Done,
+    /// このメールの処理に失敗した。
+    Failed(CoreError),
+}
+
+/// 1アカウント分の処理状態。
+struct AccountSession<'a, T: Read + Write> {
+    store: &'a dyn Store,
+    imap_conn: &'a mut ImapConnection<T>,
+    account: &'a Account,
+    uid_validity: i64,
+    ctx: &'a ClassificationContext<'a>,
+    /// 処理済み UID の区間集合。
+    ranges: ProcessedRanges,
+    summary: PipelineSummary,
+    consecutive_failures: u32,
+}
+
+impl<T: Read + Write> AccountSession<'_, T> {
+    /// 前回までに失敗したメールを再試行する。
+    /// `Break` は、新着も処理せずこのアカウントを打ち切るべきことを表す。
+    fn retry_failed_messages(&mut self) -> Result<ControlFlow<()>> {
+        let pending = self.store.list_retries(self.account)?;
+        let uids: Vec<u32> = pending.iter().map(|r| r.message_uid).collect();
+        let mut messages = self.imap_conn.fetch_messages(&uids)?;
+        messages.sort_by_key(|m| m.uid);
+
+        // ユーザーが移動・削除したメールは、再試行の必要がない。
+        if !self.ctx.dry_run {
+            for uid in uids {
+                if !messages.iter().any(|m| m.uid == uid) {
+                    self.store.delete_retry(self.account, uid)?;
+                }
             }
-            MessageOutcome::Skipped => {
-                summary.skipped += 1;
-                completed += 1;
-            }
-            MessageOutcome::Error => {
-                summary.errors += 1;
+        }
+
+        for message in &messages {
+            if self.outage_suspected() {
                 break;
             }
+            match self.process_message(message)? {
+                Outcome::Done => {
+                    if !self.ctx.dry_run {
+                        self.store.delete_retry(self.account, message.uid)?;
+                    }
+                }
+                Outcome::Failed(e) if affects_every_message(&e) => {
+                    self.report_abort();
+                    return Ok(ControlFlow::Break(()));
+                }
+                Outcome::Failed(e) => self.record_failure(message, &e)?,
+            }
         }
+        Ok(ControlFlow::Continue(()))
     }
 
-    // 5. 完了した分を処理済み区間に加えて保存する (dry-run では何も変えない)。
-    if !ctx.dry_run {
-        let newest_first = ctx.limit.is_some();
-        if let Some((lo, hi)) = completed_span(newest_first, &candidates, completed, floor, max_uid)
-        {
-            ranges.insert(lo, hi);
+    fn process_new_messages(&mut self) -> Result<()> {
+        // UID の一覧だけ取得し、処理済み区間に含まれないものを候補にする (昇順)。
+        let floor = self.ranges.floor();
+        let all_uids = self.imap_conn.list_uids_since(floor)?;
+        let max_uid = all_uids.last().copied();
+        let candidates: Vec<u32> = all_uids
+            .into_iter()
+            .filter(|&uid| !self.ranges.contains(uid))
+            .collect();
+
+        // 処理対象と処理順を決める。
+        let newest_first = self.ctx.limit.is_some();
+        let selected: Vec<u32> = match self.ctx.limit {
+            Some(limit) => {
+                println!(
+                    "アカウント '{}': 未処理 {} 件中、新しい方から {} 件を処理します。",
+                    self.account.name,
+                    candidates.len(),
+                    limit.min(candidates.len())
+                );
+                candidates.iter().rev().take(limit).copied().collect()
+            }
+            None => {
+                println!(
+                    "アカウント '{}': {} 件の未処理メールを処理します。",
+                    self.account.name,
+                    candidates.len()
+                );
+                candidates.clone()
+            }
+        };
+
+        let mut fetched: HashMap<u32, FetchedMessage> = self
+            .imap_conn
+            .fetch_messages(&selected)?
+            .into_iter()
+            .map(|m| (m.uid, m))
+            .collect();
+
+        for (index, uid) in selected.iter().enumerate() {
+            // 一覧取得から本文取得までの間に消えたメールは、処理済みとして扱う。
+            let message = fetched.remove(uid);
+            if let Some(message) = &message {
+                let probing = self.outage_suspected();
+                if let Outcome::Failed(e) = self.process_message(message)? {
+                    if probing || affects_every_message(&e) {
+                        self.report_abort();
+                        return Ok(());
+                    }
+                    self.record_failure(message, &e)?;
+                }
+            }
+
+            if let Some((lo, hi)) =
+                completed_span(newest_first, &candidates, index + 1, floor, max_uid)
+            {
+                self.ranges.insert(lo, hi);
+            }
+            self.save_progress()?;
+
+            // 消えたメールは試していないので、障害の判断材料にしない。
+            if message.is_some() && self.outage_suspected() {
+                self.report_abort();
+                return Ok(());
+            }
         }
-        processed::save(conn, account.id, &ranges)?;
-        if account.uid_validity != mailbox.uid_validity as i64 {
-            accounts::update_uid_validity(conn, account.id, mailbox.uid_validity as i64)?;
-        }
+        Ok(())
     }
 
-    Ok(summary)
+    /// 1通を分類し、必要なら移動して、結果をログに記録する。
+    fn process_message(&mut self, message: &FetchedMessage) -> Result<Outcome> {
+        let state = mime::to_email_state(&message.raw());
+        let answers = match self.ctx.classifier.classify(&state, self.ctx.questions) {
+            Ok(answers) => answers,
+            Err(e) => return self.fail(message, None, "Jev 分類", e),
+        };
+        let resolved = sorting::resolve_category(self.ctx.categories, &answers);
+
+        if self.ctx.dry_run {
+            print_dry_run(message.uid, resolved.as_ref(), &answers);
+        } else if let Some(r) = &resolved {
+            if let Err(e) = self.imap_conn.move_message(
+                message.uid,
+                &r.target_folder,
+                r.create_folder_if_missing,
+            ) {
+                return self.fail(message, Some(&answers), "フォルダ移動", e);
+            }
+            println!(
+                "  UID {}: '{}' (確率 {:.2}) -> '{}' へ移動しました",
+                message.uid, r.category_name, r.probability, r.target_folder
+            );
+        }
+
+        let status = if resolved.is_some() {
+            self.summary.moved += 1;
+            "moved"
+        } else {
+            self.summary.skipped += 1;
+            "skipped"
+        };
+        self.record_log(message, Some(&answers), resolved.as_ref(), status, None)?;
+        self.consecutive_failures = 0;
+        Ok(Outcome::Done)
+    }
+
+    fn fail(
+        &mut self,
+        message: &FetchedMessage,
+        answers: Option<&[ClassificationAnswer]>,
+        step: &str,
+        error: CoreError,
+    ) -> Result<Outcome> {
+        eprintln!(
+            "アカウント '{}' UID {}: {step}に失敗しました: {error}",
+            self.account.name, message.uid
+        );
+        self.record_log(message, answers, None, "error", Some(error.to_string()))?;
+        self.summary.errors += 1;
+        self.consecutive_failures += 1;
+        Ok(Outcome::Failed(error))
+    }
+
+    /// 失敗を再試行待ちに記録する。上限に達したメールは諦め、受信箱に残す。
+    fn record_failure(&self, message: &FetchedMessage, error: &CoreError) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        let now = unix_now();
+        let entry = self
+            .store
+            .record_retry(self.account, message.uid, &error.to_string(), now)?;
+        if should_give_up(&entry, now) {
+            eprintln!(
+                "アカウント '{}' UID {}: {} 回失敗したため再試行を終了します (メールは元のフォルダに残ります)。",
+                self.account.name, message.uid, entry.attempts
+            );
+            self.store.delete_retry(self.account, message.uid)?;
+        }
+        Ok(())
+    }
+
+    fn save_progress(&self) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        self.store
+            .save_progress(self.account, &self.ranges, self.uid_validity)
+    }
+
+    fn outage_suspected(&self) -> bool {
+        self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+    }
+
+    fn report_abort(&self) {
+        eprintln!(
+            "アカウント '{}': 障害の可能性があるため処理を中断しました。残りは次回の実行で処理します。",
+            self.account.name
+        );
+    }
+
+    fn record_log(
+        &self,
+        message: &FetchedMessage,
+        answers: Option<&[ClassificationAnswer]>,
+        resolved: Option<&ResolvedCategory>,
+        status: &str,
+        error_message: Option<String>,
+    ) -> Result<()> {
+        if self.ctx.dry_run {
+            return Ok(());
+        }
+        let matched_categories = answers.map(|a| serde_json::to_string(a).unwrap_or_default());
+        self.store.insert_log(
+            self.account,
+            &NewLogEntry {
+                message_uid: message.uid as i64,
+                message_id_header: message.message_id.clone(),
+                matched_categories,
+                resolved_category: resolved.map(|r| r.category_name.clone()),
+                moved_to_folder: resolved.map(|r| r.target_folder.clone()),
+                status: status.to_string(),
+                error_message,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 /// 候補 (昇順) のうち、処理順の先頭から `completed` 件が完了したときに、
@@ -288,103 +502,20 @@ fn completed_span(
     }
 }
 
-enum MessageOutcome {
-    Moved,
-    Skipped,
-    Error,
+/// メールの内容に関係なく、以降もすべて失敗するとわかっているエラーか。
+fn affects_every_message(error: &CoreError) -> bool {
+    matches!(error, CoreError::JevAuth | CoreError::JevRateLimited)
 }
 
-/// 1通のメールに対する分類〜振り分け〜ログ記録。呼び出し側 (昇順の全件走査、
-/// または `--limit` の降順バッチ処理) から共通で呼ばれる。
-fn handle_message<T: Read + Write>(
-    conn: &Connection,
-    imap_conn: &mut ImapConnection<T>,
-    account: &Account,
-    ctx: &ClassificationContext<'_>,
-    message: &FetchedMessage,
-) -> Result<MessageOutcome> {
-    let state = build_email_state(&message.header, &message.body);
+fn should_give_up(entry: &RetryEntry, now: i64) -> bool {
+    entry.attempts >= MAX_ATTEMPTS && now - entry.first_failed_at >= MIN_RETRY_PERIOD_SECS
+}
 
-    let answers = match ctx.classifier.classify(&state, ctx.questions) {
-        Ok(answers) => answers,
-        Err(e) => {
-            eprintln!(
-                "アカウント '{}' UID {}: Jev 分類に失敗しました: {e}",
-                account.name, message.uid
-            );
-            if !ctx.dry_run {
-                record_log(
-                    conn,
-                    account.id,
-                    message,
-                    None,
-                    None,
-                    "error",
-                    Some(e.to_string()),
-                )?;
-            }
-            return Ok(MessageOutcome::Error);
-        }
-    };
-
-    let resolved = sorting::resolve_category(ctx.categories, &answers);
-
-    if ctx.dry_run {
-        print_dry_run(message.uid, resolved.as_ref(), &answers);
-        return Ok(match resolved {
-            Some(_) => MessageOutcome::Moved,
-            None => MessageOutcome::Skipped,
-        });
-    }
-
-    match &resolved {
-        Some(r) => {
-            if let Err(e) =
-                imap_conn.move_message(message.uid, &r.target_folder, r.create_folder_if_missing)
-            {
-                eprintln!(
-                    "アカウント '{}' UID {}: フォルダ移動に失敗しました: {e}",
-                    account.name, message.uid
-                );
-                record_log(
-                    conn,
-                    account.id,
-                    message,
-                    Some(&answers),
-                    None,
-                    "error",
-                    Some(e.to_string()),
-                )?;
-                return Ok(MessageOutcome::Error);
-            }
-            println!(
-                "  UID {}: '{}' (確率 {:.2}) -> '{}' へ移動しました",
-                message.uid, r.category_name, r.probability, r.target_folder
-            );
-            record_log(
-                conn,
-                account.id,
-                message,
-                Some(&answers),
-                Some(r),
-                "moved",
-                None,
-            )?;
-            Ok(MessageOutcome::Moved)
-        }
-        None => {
-            record_log(
-                conn,
-                account.id,
-                message,
-                Some(&answers),
-                None,
-                "skipped",
-                None,
-            )?;
-            Ok(MessageOutcome::Skipped)
-        }
-    }
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn print_dry_run(uid: u32, resolved: Option<&ResolvedCategory>, answers: &[ClassificationAnswer]) {
@@ -411,37 +542,13 @@ fn format_answers(answers: &[ClassificationAnswer]) -> String {
         .join(", ")
 }
 
-fn record_log(
-    conn: &Connection,
-    account_id: i64,
-    message: &FetchedMessage,
-    answers: Option<&[ClassificationAnswer]>,
-    resolved: Option<&ResolvedCategory>,
-    status: &str,
-    error_message: Option<String>,
-) -> Result<()> {
-    let matched_categories = answers.map(|a| serde_json::to_string(a).unwrap_or_default());
-    mail_log::insert(
-        conn,
-        &NewLogEntry {
-            account_id,
-            message_uid: message.uid as i64,
-            message_id_header: message.message_id.clone(),
-            matched_categories,
-            resolved_category: resolved.map(|r| r.category_name.clone()),
-            moved_to_folder: resolved.map(|r| r.target_folder.clone()),
-            status: status.to_string(),
-            error_message,
-        },
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
-    use crate::jev_client::EmailState;
+    use crate::imap_client::test_support::{connect_plain, spawn_fake_server, FakeMessage};
+    use crate::jev_client::{EmailState, MockClassifier};
+    use crate::models::NewAccount;
+    use crate::store::SqliteStore;
 
     #[test]
     fn format_answers_lists_all_probabilities_sorted_by_name() {
@@ -458,10 +565,6 @@ mod tests {
         assert_eq!(format_answers(&answers), "invoice=0.05, spam=0.30");
         assert_eq!(format_answers(&[]), "(なし)");
     }
-    use crate::error::CoreError;
-    use crate::imap_client::test_support::{connect_plain, spawn_fake_server, FakeMessage};
-    use crate::jev_client::MockClassifier;
-    use crate::models::NewAccount;
 
     /// 常にエラーを返すテスト専用の分類器 (Jev 側の障害をシミュレートする)。
     struct ErroringClassifier;
@@ -475,10 +578,9 @@ mod tests {
         }
     }
 
-    fn seed_account(conn: &Connection) -> Account {
-        accounts::insert(
-            conn,
-            &NewAccount {
+    fn seed_account(store: &dyn Store) -> Account {
+        store
+            .insert_account(&NewAccount {
                 name: "test".to_string(),
                 imap_host: "imap.example.com".to_string(),
                 imap_port: 993,
@@ -486,19 +588,19 @@ mod tests {
                 username: "user@example.com".to_string(),
                 secret_ref: "unused-in-tests".to_string(),
                 source_folder: "INBOX".to_string(),
-            },
-        )
-        .unwrap();
-        reload(conn)
+            })
+            .unwrap();
+        reload(store)
     }
 
-    fn reload(conn: &Connection) -> Account {
-        accounts::find_by_name(conn, "test").unwrap().unwrap()
+    fn reload(store: &dyn Store) -> Account {
+        store.find_account("test").unwrap().unwrap()
     }
 
     /// 現在の処理済み区間。
-    fn ranges(conn: &Connection) -> Vec<(u32, u32)> {
-        processed::load(conn, reload(conn).id)
+    fn ranges(store: &dyn Store) -> Vec<(u32, u32)> {
+        store
+            .load_progress(&reload(store))
             .unwrap()
             .as_slice()
             .to_vec()
@@ -538,21 +640,38 @@ mod tests {
     /// 指定した UID のメールがあるメールボックスに対して、1回分の処理を行う。
     /// この実行で新しく記録されたログ (UID と状態) を UID 昇順で返す。
     fn run_once(
-        conn: &Connection,
+        store: &dyn Store,
         mailbox_uids: &[u32],
         limit: Option<usize>,
         dry_run: bool,
         classifier: &dyn EmailClassifier,
     ) -> (PipelineSummary, Vec<(i64, String)>) {
-        let max_id_before = mail_log::list_recent(conn, None, 100_000)
+        run_with_inbox(
+            store,
+            fake_messages(mailbox_uids),
+            limit,
+            dry_run,
+            classifier,
+        )
+    }
+
+    fn run_with_inbox(
+        store: &dyn Store,
+        inbox: Vec<FakeMessage>,
+        limit: Option<usize>,
+        dry_run: bool,
+        classifier: &dyn EmailClassifier,
+    ) -> (PipelineSummary, Vec<(i64, String)>) {
+        let max_id_before = store
+            .list_recent_logs(None, 100_000)
             .unwrap()
             .iter()
             .map(|e| e.id)
             .max()
             .unwrap_or(0);
 
-        let account = reload(conn);
-        let addr = spawn_fake_server(fake_messages(mailbox_uids));
+        let account = reload(store);
+        let addr = spawn_fake_server(inbox);
         let mut imap_conn = connect_plain(addr, "user@example.com", "hunter2").unwrap();
         let mailbox = imap_conn.select("INBOX").unwrap();
 
@@ -566,9 +685,10 @@ mod tests {
             limit,
         };
         let summary =
-            process_selected_account(conn, &mut imap_conn, mailbox, &account, &context).unwrap();
+            process_selected_account(store, &mut imap_conn, mailbox, &account, &context).unwrap();
 
-        let mut entries: Vec<(i64, String)> = mail_log::list_recent(conn, None, 100_000)
+        let mut entries: Vec<(i64, String)> = store
+            .list_recent_logs(None, 100_000)
             .unwrap()
             .into_iter()
             .filter(|e| e.id > max_id_before)
@@ -589,83 +709,73 @@ mod tests {
 
     #[test]
     fn moves_matching_message_records_log_and_marks_range() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
 
-        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.9));
+        let (summary, entries) = run_once(&store, &[2], None, false, &spam(0.9));
         assert_eq!((summary.moved, summary.skipped, summary.errors), (1, 0, 0));
         assert_eq!(entries, vec![(2, "moved".to_string())]);
 
-        let logs = mail_log::list_recent(&conn, Some(account.id), 10).unwrap();
+        let logs = store.list_recent_logs(Some(&account), 10).unwrap();
         assert_eq!(logs[0].resolved_category.as_deref(), Some("spam"));
         assert_eq!(logs[0].moved_to_folder.as_deref(), Some("Junk"));
 
-        assert_eq!(ranges(&conn), vec![(1, 2)]);
-        assert_eq!(reload(&conn).uid_validity, 42, "UIDVALIDITY も記録される");
+        assert_eq!(ranges(&store), vec![(1, 2)]);
+        assert_eq!(reload(&store).uid_validity, 42, "UIDVALIDITY も記録される");
     }
 
     #[test]
     fn skips_message_below_threshold_but_still_marks_it_processed() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
 
-        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.1));
+        let (summary, entries) = run_once(&store, &[2], None, false, &spam(0.1));
         assert_eq!((summary.moved, summary.skipped), (0, 1));
         assert_eq!(entries, vec![(2, "skipped".to_string())]);
-        assert_eq!(ranges(&conn), vec![(1, 2)]);
+        assert_eq!(ranges(&store), vec![(1, 2)]);
     }
 
     #[test]
     fn dry_run_does_not_write_log_or_ranges() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
 
-        let (summary, entries) = run_once(&conn, &[2], None, true, &spam(0.9));
+        let (summary, entries) = run_once(&store, &[2], None, true, &spam(0.9));
         assert_eq!(summary.moved, 1);
         assert!(entries.is_empty());
-        assert!(ranges(&conn).is_empty());
-    }
-
-    #[test]
-    fn classify_error_is_logged_and_the_message_stays_unprocessed() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
-
-        let (summary, entries) = run_once(&conn, &[2], None, false, &ErroringClassifier);
-        assert_eq!(summary.errors, 1);
-        assert_eq!(entries, vec![(2, "error".to_string())]);
-        assert!(ranges(&conn).is_empty(), "次回再試行できるよう未処理のまま");
+        assert!(ranges(&store).is_empty());
     }
 
     #[test]
     fn already_processed_uids_are_not_judged_again() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
         let mut r = ProcessedRanges::default();
         r.insert(1, 2);
-        processed::save(&conn, account.id, &r).unwrap();
+        store.save_progress(&account, &r, 42).unwrap();
 
         // 処理済みの UID 2 は (INBOX に残っていても) 再判定されない。
-        let (summary, entries) = run_once(&conn, &[2], None, false, &spam(0.9));
+        let (summary, entries) = run_once(&store, &[2], None, false, &spam(0.9));
         assert_eq!((summary.moved, summary.skipped, summary.errors), (0, 0, 0));
         assert!(entries.is_empty());
     }
 
     #[test]
     fn limit_picks_newest_n_first() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
 
-        let (summary, entries) = run_once(&conn, &[10, 20, 30, 40, 50], Some(2), false, &spam(0.9));
+        let (summary, entries) =
+            run_once(&store, &[10, 20, 30, 40, 50], Some(2), false, &spam(0.9));
         assert_eq!(summary.moved, 2);
         assert_eq!(moved(&entries), vec![40, 50]);
-        assert_eq!(ranges(&conn), vec![(40, 50)]);
+        assert_eq!(ranges(&store), vec![(40, 50)]);
     }
 
     #[test]
     fn repeated_limit_runs_walk_backward_and_finish_without_duplicates() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
         let uids = [10, 20, 30, 40, 50];
 
         // (この回で移動される UID, この回の後の処理済み区間)
@@ -677,47 +787,24 @@ mod tests {
             (&[], vec![(1, 50)]),
         ];
         for (expected_moved, expected_ranges) in steps {
-            let (_, entries) = run_once(&conn, &uids, Some(2), false, &spam(0.9));
+            let (_, entries) = run_once(&store, &uids, Some(2), false, &spam(0.9));
             assert_eq!(moved(&entries), expected_moved);
-            assert_eq!(ranges(&conn), expected_ranges);
+            assert_eq!(ranges(&store), expected_ranges);
         }
     }
 
     #[test]
     fn limit_dry_run_previews_the_same_batch_every_time() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
 
         for _ in 0..2 {
             let (summary, entries) =
-                run_once(&conn, &[10, 20, 30, 40, 50], Some(2), true, &spam(0.9));
+                run_once(&store, &[10, 20, 30, 40, 50], Some(2), true, &spam(0.9));
             assert_eq!(summary.moved, 2);
             assert!(entries.is_empty());
-            assert!(ranges(&conn).is_empty());
+            assert!(ranges(&store).is_empty());
         }
-    }
-
-    #[test]
-    fn limit_error_then_recovery_retries_from_the_failed_message() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
-        let uids = [10, 20, 30];
-
-        // 降順の先頭 (30) で失敗する: 何も処理済みにならない。
-        let (summary, entries) = run_once(&conn, &uids, Some(2), false, &ErroringClassifier);
-        assert_eq!(summary.errors, 1);
-        assert_eq!(entries, vec![(30, "error".to_string())]);
-        assert!(ranges(&conn).is_empty());
-
-        // 復旧後は 30 からやり直し、最終的に全件が1回ずつ移動される。
-        let mut all_moved = Vec::new();
-        for _ in 0..3 {
-            let (_, entries) = run_once(&conn, &uids, Some(2), false, &spam(0.9));
-            all_moved.extend(moved(&entries));
-        }
-        all_moved.sort_unstable();
-        assert_eq!(all_moved, vec![10, 20, 30]);
-        assert_eq!(ranges(&conn), vec![(1, 30)]);
     }
 
     /// 仕様の確認: 最新 UID 500 のとき N=100 で 401〜500 を処理し、150 通届いて
@@ -725,91 +812,346 @@ mod tests {
     /// (件数を 1/10 にして同じ構造を検証する)
     #[test]
     fn new_mail_arriving_mid_sweep_is_handled_newest_first_without_gaps_or_duplicates() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
         let n = Some(10);
 
         let initial: Vec<u32> = (1..=50).collect();
-        let (_, e) = run_once(&conn, &initial, n, false, &spam(0.9));
+        let (_, e) = run_once(&store, &initial, n, false, &spam(0.9));
         assert_eq!(moved(&e), (41..=50).collect::<Vec<i64>>());
-        assert_eq!(ranges(&conn), vec![(41, 50)]);
+        assert_eq!(ranges(&store), vec![(41, 50)]);
 
         // 15 通届いて最新が 65 になる。
         let after_arrival: Vec<u32> = (1..=65).collect();
-        let (_, e) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+        let (_, e) = run_once(&store, &after_arrival, n, false, &spam(0.9));
         assert_eq!(moved(&e), (56..=65).collect::<Vec<i64>>());
-        assert_eq!(ranges(&conn), vec![(41, 50), (56, 65)]);
+        assert_eq!(ranges(&store), vec![(41, 50), (56, 65)]);
 
         // 未処理のうち新しい方 10 件 = 51〜55 と 36〜40。
-        let (_, e) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+        let (_, e) = run_once(&store, &after_arrival, n, false, &spam(0.9));
         assert_eq!(moved(&e), (36..=40).chain(51..=55).collect::<Vec<i64>>());
-        assert_eq!(ranges(&conn), vec![(36, 65)], "区間は1つにまとまる");
+        assert_eq!(ranges(&store), vec![(36, 65)], "区間は1つにまとまる");
 
         // 最後まで回し切ると、全 65 通がちょうど1回ずつ処理されている。
         while {
-            let (s, _) = run_once(&conn, &after_arrival, n, false, &spam(0.9));
+            let (s, _) = run_once(&store, &after_arrival, n, false, &spam(0.9));
             s.moved > 0
         } {}
-        let mut all: Vec<i64> = mail_log::list_recent(&conn, None, 10_000)
+        let mut all: Vec<i64> = store
+            .list_recent_logs(None, 10_000)
             .unwrap()
             .into_iter()
             .map(|e| e.message_uid)
             .collect();
         all.sort_unstable();
         assert_eq!(all, (1..=65).collect::<Vec<i64>>());
-        assert_eq!(ranges(&conn), vec![(1, 65)]);
+        assert_eq!(ranges(&store), vec![(1, 65)]);
     }
 
     #[test]
     fn mixing_limited_and_unlimited_runs_never_judges_a_message_twice() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
         let uids: Vec<u32> = (1..=50).collect();
 
-        let (_, e) = run_once(&conn, &uids, Some(10), false, &spam(0.9));
+        let (_, e) = run_once(&store, &uids, Some(10), false, &spam(0.9));
         assert_eq!(moved(&e), (41..=50).collect::<Vec<i64>>());
 
         // `--limit` なしの通常実行は、残りの 1〜40 だけを処理する。
-        let (_, e) = run_once(&conn, &uids, None, false, &spam(0.9));
+        let (_, e) = run_once(&store, &uids, None, false, &spam(0.9));
         assert_eq!(moved(&e), (1..=40).collect::<Vec<i64>>());
-        assert_eq!(ranges(&conn), vec![(1, 50)]);
+        assert_eq!(ranges(&store), vec![(1, 50)]);
     }
 
     #[test]
     fn gaps_between_existing_uids_do_not_fragment_the_ranges() {
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
         // 3, 5, 9 以外の UID は (移動・削除済みで) 存在しない。
         let uids = [3, 5, 9];
 
-        run_once(&conn, &uids, Some(1), false, &spam(0.9));
-        assert_eq!(ranges(&conn), vec![(9, 9)]);
-        run_once(&conn, &uids, Some(1), false, &spam(0.9));
-        assert_eq!(ranges(&conn), vec![(5, 9)], "5〜9 の隙間も含めて1区間");
-        run_once(&conn, &uids, Some(1), false, &spam(0.9));
-        assert_eq!(ranges(&conn), vec![(1, 9)]);
+        run_once(&store, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&store), vec![(9, 9)]);
+        run_once(&store, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&store), vec![(5, 9)], "5〜9 の隙間も含めて1区間");
+        run_once(&store, &uids, Some(1), false, &spam(0.9));
+        assert_eq!(ranges(&store), vec![(1, 9)]);
 
         // 昇順の通常実行でも 1 区間にまとまる。
-        let conn = db::open_in_memory().unwrap();
-        seed_account(&conn);
-        run_once(&conn, &uids, None, false, &spam(0.9));
-        assert_eq!(ranges(&conn), vec![(1, 9)]);
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_account(&store);
+        run_once(&store, &uids, None, false, &spam(0.9));
+        assert_eq!(ranges(&store), vec![(1, 9)]);
     }
 
     #[test]
     fn uid_validity_change_discards_previous_ranges() {
-        let conn = db::open_in_memory().unwrap();
-        let account = seed_account(&conn);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
         let mut r = ProcessedRanges::default();
         r.insert(1, 10);
-        processed::save(&conn, account.id, &r).unwrap();
-        accounts::update_uid_validity(&conn, account.id, 99).unwrap(); // fake は 42 を返す
+        store.save_progress(&account, &r, 99).unwrap(); // fake は 42 を返す
 
         // 番号体系が変わったので、以前の区間 (1〜10) は無効: UID 5, 6 も処理される。
-        let (summary, _) = run_once(&conn, &[5, 6], None, false, &spam(0.9));
+        let (summary, _) = run_once(&store, &[5, 6], None, false, &spam(0.9));
         assert_eq!(summary.moved, 2);
-        assert_eq!(ranges(&conn), vec![(1, 6)]);
-        assert_eq!(reload(&conn).uid_validity, 42);
+        assert_eq!(ranges(&store), vec![(1, 6)]);
+        assert_eq!(reload(&store).uid_validity, 42);
+    }
+
+    /// 本文に "poison" を含むメールだけ失敗する分類器。
+    struct PoisonClassifier;
+    impl EmailClassifier for PoisonClassifier {
+        fn classify(
+            &self,
+            state: &EmailState,
+            _questions: &[ClassificationQuestion],
+        ) -> Result<Vec<ClassificationAnswer>> {
+            if state.body.contains("poison") {
+                return Err(CoreError::Jev("HTTP 400".to_string()));
+            }
+            Ok(vec![ClassificationAnswer {
+                category_name: "spam".to_string(),
+                probability: 0.1,
+            }])
+        }
+    }
+
+    struct RateLimitedClassifier;
+    impl EmailClassifier for RateLimitedClassifier {
+        fn classify(
+            &self,
+            _state: &EmailState,
+            _questions: &[ClassificationQuestion],
+        ) -> Result<Vec<ClassificationAnswer>> {
+            Err(CoreError::JevRateLimited)
+        }
+    }
+
+    /// `--limit` なしで1回分の処理を行う (受信箱は (UID, 本文) で指定)。
+    fn run_bodies(
+        store: &dyn Store,
+        inbox: &[(u32, &'static str)],
+        classifier: &dyn EmailClassifier,
+    ) -> PipelineSummary {
+        run_bodies_limited(store, inbox, None, classifier)
+    }
+
+    fn run_bodies_limited(
+        store: &dyn Store,
+        inbox: &[(u32, &'static str)],
+        limit: Option<usize>,
+        classifier: &dyn EmailClassifier,
+    ) -> PipelineSummary {
+        let inbox = inbox
+            .iter()
+            .map(|&(uid, body)| FakeMessage {
+                uid,
+                body,
+                ..FakeMessage::default()
+            })
+            .collect();
+        run_with_inbox(store, inbox, limit, false, classifier).0
+    }
+
+    fn up_to(uid: u32) -> ProcessedRanges {
+        let mut ranges = ProcessedRanges::default();
+        ranges.insert(1, uid);
+        ranges
+    }
+
+    fn pending_uids(store: &dyn Store, account: &Account) -> Vec<u32> {
+        let pending = store.list_retries(account).unwrap();
+        pending.iter().map(|r| r.message_uid).collect()
+    }
+
+    #[test]
+    fn one_failing_message_does_not_block_the_rest() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let inbox = [(2, "ok"), (3, "poison"), (4, "ok"), (5, "ok")];
+
+        let summary = run_bodies(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (3, 1));
+        assert_eq!(ranges(&store), vec![(1, 5)]);
+        assert_eq!(pending_uids(&store, &account), vec![3]);
+
+        let logs = store.list_recent_logs(Some(&account), 10).unwrap();
+        let failed = logs.iter().find(|l| l.message_uid == 3).unwrap();
+        assert_eq!(failed.status, "error");
+        assert!(failed.error_message.is_some());
+
+        // 次回は失敗分だけを再試行し、処理済みのメールは分類し直さない。
+        let summary = run_bodies(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (0, 1));
+        assert_eq!(store.list_retries(&account).unwrap()[0].attempts, 2);
+    }
+
+    #[test]
+    fn retry_that_succeeds_is_removed_from_pending() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        run_bodies(&store, &[(2, "poison"), (3, "ok")], &PoisonClassifier);
+        assert_eq!(pending_uids(&store, &account), vec![2]);
+
+        let recovered = MockClassifier::new(vec![ClassificationAnswer {
+            category_name: "spam".to_string(),
+            probability: 0.9,
+        }]);
+        let summary = run_bodies(&store, &[(2, "poison"), (3, "ok")], &recovered);
+        assert_eq!((summary.moved, summary.errors), (1, 0));
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn retry_is_dropped_when_message_left_the_folder() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        run_bodies(&store, &[(2, "poison"), (3, "ok")], &PoisonClassifier);
+
+        let summary = run_bodies(&store, &[(3, "ok")], &PoisonClassifier);
+        assert_eq!(summary.errors, 0);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn long_outage_does_not_pile_up_pending_messages_and_recovers() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let inbox: Vec<(u32, &'static str)> = (2..12).map(|uid| (uid, "ok")).collect();
+
+        // 3件連続の失敗で打ち切る。
+        assert_eq!(run_bodies(&store, &inbox, &ErroringClassifier).errors, 3);
+        assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+
+        // 障害が続く間は、再試行3件と新着1件を試すだけで先へ進まない。
+        for _ in 0..3 {
+            assert_eq!(run_bodies(&store, &inbox, &ErroringClassifier).errors, 4);
+            assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+            assert_eq!(ranges(&store), vec![(1, 4)]);
+        }
+
+        // 復旧したら全件処理される。
+        let summary = run_bodies(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (10, 0));
+        assert_eq!(ranges(&store), vec![(1, 11)]);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn new_mail_is_processed_even_when_three_pending_messages_keep_failing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let mut inbox = vec![(2, "poison"), (3, "poison"), (4, "poison")];
+        run_bodies(&store, &inbox, &PoisonClassifier);
+
+        inbox.extend([(5, "ok"), (6, "ok")]);
+        let summary = run_bodies(&store, &inbox, &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (2, 3));
+        assert_eq!(ranges(&store), vec![(1, 6)]);
+        assert_eq!(pending_uids(&store, &account), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn rate_limit_stops_immediately_without_counting_as_failure() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+
+        let summary = run_bodies(&store, &[(2, "a"), (3, "b")], &RateLimitedClassifier);
+        assert_eq!(summary.errors, 1);
+        assert!(ranges(&store).is_empty());
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn gives_up_only_after_enough_attempts_and_time() {
+        let entry = |attempts| RetryEntry {
+            message_uid: 1,
+            attempts,
+            first_failed_at: 1_000,
+            last_error: String::new(),
+        };
+        let day_later = 1_000 + MIN_RETRY_PERIOD_SECS;
+        assert!(!should_give_up(&entry(MAX_ATTEMPTS), day_later - 1));
+        assert!(!should_give_up(&entry(MAX_ATTEMPTS - 1), day_later));
+        assert!(should_give_up(&entry(MAX_ATTEMPTS), day_later));
+    }
+
+    #[test]
+    fn exhausted_message_is_no_longer_retried() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        store.save_progress(&account, &up_to(2), 42).unwrap();
+        for _ in 1..MAX_ATTEMPTS {
+            store.record_retry(&account, 2, "old", 0).unwrap();
+        }
+
+        let inbox = [(2, "poison")];
+        assert_eq!(run_bodies(&store, &inbox, &PoisonClassifier).errors, 1);
+        assert!(pending_uids(&store, &account).is_empty());
+        assert_eq!(run_bodies(&store, &inbox, &PoisonClassifier).errors, 0);
+    }
+
+    #[test]
+    fn uid_validity_change_discards_pending_retries() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        // fake サーバーの UIDVALIDITY は 42。
+        store.save_progress(&account, &up_to(9), 41).unwrap();
+        store.record_retry(&account, 9, "old", 0).unwrap();
+
+        let summary = run_bodies(&store, &[(2, "ok")], &PoisonClassifier);
+        assert_eq!((summary.skipped, summary.errors), (1, 0));
+        assert_eq!(ranges(&store), vec![(1, 2)]);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn limited_run_records_failures_and_retries_them_outside_the_limit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let inbox = [(10, "ok"), (20, "ok"), (30, "poison"), (40, "ok")];
+
+        // 新しい方から 40, 30。30 は失敗するが、再試行待ちとして先へ進む。
+        let s = run_bodies_limited(&store, &inbox, Some(2), &PoisonClassifier);
+        assert_eq!((s.skipped, s.errors), (1, 1));
+        assert_eq!(ranges(&store), vec![(30, 40)]);
+        assert_eq!(pending_uids(&store, &account), vec![30]);
+
+        // 次回は 30 の再試行に加えて、未処理の 20, 10 を処理する。
+        let s = run_bodies_limited(&store, &inbox, Some(2), &PoisonClassifier);
+        assert_eq!((s.skipped, s.errors), (2, 1));
+        assert_eq!(ranges(&store), vec![(1, 40)]);
+        assert_eq!(pending_uids(&store, &account), vec![30]);
+    }
+
+    #[test]
+    fn limited_run_stopped_by_an_outage_keeps_the_rest_unprocessed() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let uids: Vec<u32> = (1..=10).collect();
+
+        let (s, _) = run_once(&store, &uids, Some(8), false, &ErroringClassifier);
+        assert_eq!(s.errors, 3);
+        assert_eq!(ranges(&store), vec![(8, 10)]);
+        assert_eq!(pending_uids(&store, &account), vec![8, 9, 10]);
+
+        // 復旧後は再試行分と残りが、それぞれ1回ずつ処理される。
+        let (_, entries) = run_once(&store, &uids, None, false, &spam(0.9));
+        assert_eq!(moved(&entries), (1..=10).collect::<Vec<i64>>());
+        assert_eq!(ranges(&store), vec![(1, 10)]);
+        assert!(pending_uids(&store, &account).is_empty());
+    }
+
+    #[test]
+    fn dry_run_failure_changes_nothing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let account = seed_account(&store);
+        let (s, entries) = run_once(&store, &[2], None, true, &ErroringClassifier);
+        assert_eq!(s.errors, 1);
+        assert!(entries.is_empty());
+        assert!(ranges(&store).is_empty());
+        assert!(pending_uids(&store, &account).is_empty());
     }
 
     #[test]

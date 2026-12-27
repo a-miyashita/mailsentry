@@ -1,4 +1,4 @@
-//! 組み込みのカテゴリ・プリセット (docs/adrs/0005-category-presets.md)。
+//! 組み込みのカテゴリ・プリセット (docs/adrs/0006-category-presets.md)。
 //!
 //! Jev に渡す判定基準の文面 (`jev_instructions`) は精度を左右するが、利用者が
 //! 毎回ゼロから書くのは難しい。よくある振り分けを、検証済みの文面つきの
