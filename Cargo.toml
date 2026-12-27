@@ -4,6 +4,7 @@ members = [
     "crates/mailsentry-core",
     "crates/mailsentry-sorter",
     "crates/mailsentry-cli",
+    "crates/mailsentry-lambda",
 ]
 
 [workspace.package]
@@ -49,4 +50,5 @@ serde_json = "1"
 aws-config = "1"
 aws-sdk-dynamodb = "1"
 aws-sdk-ssm = "1"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+lambda_runtime = { version = "1", default-features = false }

@@ -9,6 +9,7 @@ mailsentry/
 │   ├── mailsentry-core/       # 共通ライブラリ
 │   ├── mailsentry-sorter/     # 振り分けプログラム (バイナリ)
 │   ├── mailsentry-cli/        # 設定プログラム CUI (バイナリ)
+│   ├── mailsentry-lambda/     # 振り分けプログラム AWS Lambda 版 (バイナリ、`aws` feature が必要)
 │   └── mailsentry-gui/        # 設定プログラム GUI (Phase 2, 未着手)
 └── docs/
 ```

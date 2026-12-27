@@ -13,12 +13,12 @@ use mailsentry_core::jev_client::{
     ClassificationQuestion, EmailClassifier, EmailState, JevClassifier,
 };
 use mailsentry_core::models::{NewAccount, NewCategory};
+use mailsentry_core::pipeline::RunOptions;
 use mailsentry_core::provision::{self, Upsert};
+use mailsentry_core::settings::JEV_API_KEY_SETTING;
 use mailsentry_core::{pipeline, presets, CoreError, MailSentryPaths, Store};
 
 use backend::Backend;
-
-const JEV_API_KEY_SETTING: &str = "jev_api_key_ref";
 
 #[derive(Parser, Debug)]
 #[command(name = "mailsentry-cli", version, about)]
@@ -692,8 +692,11 @@ fn handle_run(backend: &Backend, args: RunArgs) -> Result<()> {
         &target_accounts,
         &sorted_categories,
         &classifier,
-        args.dry_run,
-        args.limit,
+        RunOptions {
+            dry_run: args.dry_run,
+            limit: args.limit,
+            stop_at: None,
+        },
     );
 
     println!(

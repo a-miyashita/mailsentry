@@ -25,7 +25,7 @@
   パスワードへの参照 (実体は暗号文そのもの、または暗号文を指すID)。詳細は
   [ADR-0003](../adrs/0003-secret-storage.md) |
 | source_folder | TEXT | 走査対象フォルダ (既定 `INBOX`) |
-| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は `processed_ranges` と `message_retries` を破棄して最初からやり直す) |
+| uid_validity | INTEGER | IMAP UIDVALIDITY (変化した場合は `processed_ranges` と `message_retries` を破棄して最初からやり直す。DynamoDB では[扱いが異なる](08-dynamodb-store.md)) |
 | enabled | INTEGER (bool) | 有効/無効フラグ |
 | created_at / updated_at | TEXT | |
 

@@ -33,9 +33,6 @@ const CURSOR: &str = "CURSOR";
 const RETRY: &str = "RETRY#";
 const LOCK: &str = "LOCK";
 
-/// ロックの有効期間。異常終了でロックが残っても、これを過ぎれば取得できる。
-const LOCK_LEASE_SECS: u64 = 30 * 60;
-
 /// 分類ログの保存期間。過ぎたログは DynamoDB の TTL 機能が削除する。
 const LOG_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
 
@@ -71,12 +68,14 @@ impl DynamoDbStore {
 
     /// 多重起動防止のロックを取得する。戻り値を破棄すると解放される。
     /// 他のプロセスが取得中なら `CoreError::LockHeld` を返す。
-    pub fn acquire_lock(&self) -> Result<DynamoDbLock<'_>> {
+    ///
+    /// `lease` は有効期間。異常終了でロックが残っても、これを過ぎれば取得できる。
+    pub fn acquire_lock(&self, lease: Duration) -> Result<DynamoDbLock<'_>> {
         let now = unix_time(SystemTime::now());
         let owner = format!("{}-{}", std::process::id(), now.as_nanos());
         let mut item = key(LOCK, LOCK);
         item.insert("lock_owner".into(), s(&owner));
-        item.insert("locked_until".into(), n(now.as_secs() + LOCK_LEASE_SECS));
+        item.insert("locked_until".into(), n((now + lease).as_secs()));
         // SDK が応答を受け取れずに再送した場合に備え、自分が取得済みでも成功とする。
         let result = self.block_on(
             self.client
@@ -439,6 +438,11 @@ impl Store for DynamoDbStore {
             ranges.insert(number(range, "lo")?, number(range, "hi")?);
         }
         Ok(ranges)
+    }
+
+    /// 無人で動かし続けるため、項目の消失などで全メールを処理し直すことを防ぐ。
+    fn may_start_from_scratch(&self) -> bool {
+        false
     }
 
     fn save_progress(
@@ -824,6 +828,8 @@ mod tests {
         AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
     };
 
+    const LEASE: Duration = Duration::from_secs(60);
+
     /// DynamoDB Local に、テストごとに別のテーブルを作って接続する。
     fn local_store(table: &str) -> DynamoDbStore {
         let endpoint = std::env::var("DYNAMODB_TEST_ENDPOINT")
@@ -912,20 +918,26 @@ mod tests {
     #[ignore = "DynamoDB Local が必要"]
     fn lock_is_exclusive_and_expires() {
         let store = local_store("lock");
-        let first = store.acquire_lock().unwrap();
-        assert!(matches!(store.acquire_lock(), Err(CoreError::LockHeld)));
+        let first = store.acquire_lock(LEASE).unwrap();
+        assert!(matches!(
+            store.acquire_lock(LEASE),
+            Err(CoreError::LockHeld)
+        ));
         drop(first);
 
         // 期限切れのロックは奪える。元の持ち主が解放しても、奪った側のロックは残る。
-        let stale = store.acquire_lock().unwrap();
+        let stale = store.acquire_lock(LEASE).unwrap();
         store
             .update_existing(LOCK, LOCK, vec![("locked_until", n(1))])
             .unwrap();
-        let taken = store.acquire_lock().unwrap();
+        let taken = store.acquire_lock(LEASE).unwrap();
         drop(stale);
-        assert!(matches!(store.acquire_lock(), Err(CoreError::LockHeld)));
+        assert!(matches!(
+            store.acquire_lock(LEASE),
+            Err(CoreError::LockHeld)
+        ));
         drop(taken);
-        store.acquire_lock().unwrap();
+        store.acquire_lock(LEASE).unwrap();
     }
 
     #[test]

@@ -76,6 +76,9 @@ pub enum CoreError {
     #[error("アカウント '{0}' の処理状態が初期化されていません。受信箱の全メールを処理対象にしないよう、処理を中止しました (`mailsentry-cli account mark-processed` で初期化してください)")]
     ProgressNotInitialized(String),
 
+    #[error("アカウント '{account}' の UIDVALIDITY が変化したため ({old} -> {new})、処理済みの記録が使えません。受信箱の全メールを処理対象にしないよう、処理を中止しました (`mailsentry-cli account mark-processed` で初期化してください)")]
+    UidValidityChanged { account: String, old: i64, new: i64 },
+
     #[error("プリセット '{0}' は存在しません (`category preset list` で一覧を確認できます)")]
     PresetNotFound(String),
 

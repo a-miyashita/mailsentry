@@ -33,9 +33,13 @@ pub trait Store {
     fn delete_account(&self, name: &str) -> Result<Option<usize>>;
     /// 処理済み UID の区間集合を返す。
     ///
-    /// まだ一度も保存していない場合の扱いは保存先による。SQLite は空の集合を返し
-    /// (=全メールが未処理)、DynamoDB は `CoreError::ProgressNotInitialized` を返す。
+    /// まだ一度も保存していない場合は、[`Self::may_start_from_scratch`] が `true` なら
+    /// 空の集合、`false` なら `CoreError::ProgressNotInitialized` を返す。
     fn load_progress(&self, account: &Account) -> Result<ProcessedRanges>;
+    /// 処理済み UID の記録が使えない (まだ無い、または UIDVALIDITY が変わった) とき、
+    /// 全メールを未処理とみなして処理を始めてよいか。`false` なら、明示的に初期化
+    /// されるまでエラーにする。
+    fn may_start_from_scratch(&self) -> bool;
     /// 処理済み UID の区間集合と、それが有効な UIDVALIDITY を、不可分に置き換える。
     fn save_progress(
         &self,
@@ -130,6 +134,10 @@ impl Store for SqliteStore {
 
     fn load_progress(&self, account: &Account) -> Result<ProcessedRanges> {
         processed::load(&self.conn, account.id)
+    }
+
+    fn may_start_from_scratch(&self) -> bool {
+        true
     }
 
     fn save_progress(

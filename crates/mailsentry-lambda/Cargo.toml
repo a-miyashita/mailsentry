@@ -1,0 +1,22 @@
+[package]
+name = "mailsentry-lambda"
+version.workspace = true
+edition.workspace = true
+description = "MailSentry 振り分けプログラム (AWS Lambda 版)"
+
+# `cargo build --workspace` で AWS SDK をビルドしないよう、`aws` feature を有効に
+# したときだけビルドする。
+[[bin]]
+name = "mailsentry-lambda"
+path = "src/main.rs"
+required-features = ["aws"]
+
+[dependencies]
+mailsentry-core = { path = "../mailsentry-core" }
+anyhow.workspace = true
+serde_json.workspace = true
+lambda_runtime = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+aws = ["mailsentry-core/aws", "dep:lambda_runtime", "dep:tokio"]
