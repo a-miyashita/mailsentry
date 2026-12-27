@@ -3,10 +3,10 @@
 今フェーズでは実装が容易な CUI (コマンドラインインタフェース) 版のみを実装する
 (GUI は Phase 2 で `mailsentry-gui` crate として追加予定)。
 
-## 1. コマンド体系 (`mailsentry-cli`, `clap` によるサブコマンド構成を想定)
+## 1. コマンド体系 (`mailsentry-cli`)
 
 ```
-mailsentry-cli account add       # IMAP アカウント追加 (対話式でホスト/ポート/ID/パスワード入力)
+mailsentry-cli account add       # IMAP アカウント追加 (パスワードは省略時に対話入力)
 mailsentry-cli account list
 mailsentry-cli account remove <name>
 mailsentry-cli account test <name>      # IMAP 接続確認のみ実行
@@ -44,10 +44,9 @@ mailsentry-cli log show [--account <name>] [--limit N]
 
 ## 3. 入力バリデーション
 
-- IMAP ホスト/ポート/TLS 設定は `account add` 時に実際に接続テストを行い、
-  失敗時は保存前にエラー内容を提示する。
-- パスワード/API キーは端末エコーを無効化して入力を受け取る (`rpassword` 等の
-  利用を想定)。
+- `account add` は接続テストを行わずに保存する。登録後に `account test` で
+  接続できることを確認する。
+- パスワード/API キーは端末エコーを無効化して入力を受け取る (`rpassword`)。
 
 ## 4. `run --once --dry-run` の挙動
 

@@ -91,7 +91,7 @@ pub trait EmailClassifier {
    「マッチ」とする。
 2. マッチしたカテゴリが複数ある場合、`categories.priority` の昇順で最初の
    1 件を採用し、そのカテゴリの `target_folder` へ移動する
-   (単一フォルダへの排他的振り分け。2026-09-23 のヒアリングで確定)。
+   (単一フォルダへの排他的振り分け)。
 3. マッチするカテゴリが無い場合は移動を行わず、`classification_log.status =
    "skipped"` として記録する。
 

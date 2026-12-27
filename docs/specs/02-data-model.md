@@ -48,8 +48,7 @@
 存在しない UID (移動・削除済み) の隙間も区間に含めて記録するため、区間の数は
 通常少ないまま保たれる。
 
-> 複数 IMAP アカウントへの対応は確定要件 (2026-09-23 ヒアリングで確認)。
-> 本スキーマ・CLI は最初から複数アカウント登録を前提とする。
+> 本スキーマ・CLI は複数の IMAP アカウントの登録を前提とする。
 
 ## 3. `categories` — 分類カテゴリ
 
@@ -63,7 +62,7 @@
 | target_folder | TEXT | マッチ時の移動先 IMAP フォルダ名 |
 | threshold | REAL | この確率以上でマッチ扱い (既定 0.5 目安、要調整) |
 | priority | INTEGER | 複数カテゴリがマッチした場合の優先順位 (小さいほど優先。
-  優先順位順の排他的振り分けを採用、確定済み) |
+  優先順位順の排他的振り分け) |
 | create_folder_if_missing | INTEGER (bool) | 対象フォルダが無い場合に自動作成するか |
 | enabled | INTEGER (bool) | |
 | preset_id | TEXT | 由来のプリセット ID (自作カテゴリは NULL)。[ADR-0006](../adrs/0006-category-presets.md) |
@@ -71,7 +70,7 @@
 | created_at / updated_at | TEXT | |
 
 カテゴリは固定セットではなく、ユーザーが CLI (`category add/edit/remove`) から
-自由に追加・編集・削除できる可変リストとする(確定要件)。`spam` などの
+自由に追加・編集・削除できる可変リストとする。`spam` などの
 よくあるカテゴリは、検証済みの指示文つきのプリセットとして同梱し、
 `category preset add` で追加できる (ADR-0006)。
 

@@ -1,11 +1,14 @@
 # MVP 実装プラン
 
-前提: [docs/specs/99-open-questions.md](../specs/99-open-questions.md) の
-未確定事項 (Q1〜Q8) は 2026-09-23 のヒアリングで全て解決済み。
+前提: 初期設計の論点 (Q1〜Q8) と決定は
+[docs/specs/99-open-questions.md](../specs/99-open-questions.md) を参照。
+
+本書は各 Phase 完了時点の記録であり、その後の変更は原則として反映していない。現在の仕様は
+[docs/specs/](../specs/) を参照。
 
 ## Phase 0: 設計確定 — 完了 (2026-09-23)
 
-- [x] Q1〜Q8 の回答を得て、関連する仕様書・ADR を更新する
+- [x] Q1〜Q8 を決定し、関連する仕様書・ADR を更新する
 - [x] ADR-0001 (storage engine), ADR-0003 (secret storage) を Accepted に更新
 - [x] ADR-0004 (category/rule extensibility) を新規作成
 
@@ -55,7 +58,7 @@ EXPUNGE/LOGOUT に応答) に対する結合テストを 6 件追加、mailsentr
 
 - [x] `EmailClassifier` trait 定義 (`mailsentry-core::jev_client`)
 - [x] `JevClassifier` 実装。当初は公開情報から組み立てた暫定スキーマだったが、
-  ユーザー提供の実 API キーで実際に叩いたところ `noul` 型質問の
+  実際の API で確認したところ `noul` 型質問の
   レスポンス形式が想定と異なり (`{"noul":{"probability":0.98}}` ではなく
   `{"noul":0.98}` と数値が直接入る)、`error decoding response body` で
   失敗することが判明。`JevAnswer.noul` を `Option<f64>` に修正して解決
@@ -99,8 +102,8 @@ mailsentry-core のテストは計 57 件。ロック・振り分け・エラー
 
 - [x] `account` / `category` / `jev` / `log` サブコマンド実装 (Phase 1 で前倒し実装済み)
 - [x] 初回起動時のディレクトリ・DB 初期化 (Phase 1 で前倒し実装済み)
-- [ ] 既定 `spam` カテゴリの自動投入 (`categories::ensure_default_spam_category`
-  は実装済みだが未配線。IMAP フォルダ一覧取得と組み合わせて
+- [ ] 既定 `spam` カテゴリの自動投入 (その後、プリセットの追加に置き換えた。
+  [ADR-0006](../adrs/0006-category-presets.md) 参照。IMAP フォルダ一覧取得と組み合わせて
   `Junk`/`Spam` らしきフォルダ名を提案する UX は将来の改善候補とする
   (必須機能ではなく、`category add` で手動登録すれば代替可能なため MVP としては許容))
 - [x] `run --once` (手動実行、`mailsentry-sorter` と共通の `pipeline` を使用) 実装
@@ -124,14 +127,14 @@ mailsentry-core のテストは計 57 件。ロック・振り分け・エラー
 **検証状況:** `--print-only`・`status`・空の状態への `uninstall`
 (書き込みを伴わない安全な no-op) は実機 (Linux) で動作確認済み。
 実際に `crontab` へ書き込む `schedule install` (`--yes`/確認応答あり) の
-実行、および Windows での `schtasks` 経路は、この開発環境のシステム状態を
-不用意に変更しないため未実施。ユーザー環境での実行時に確認すること
+実行、および Windows での `schtasks` 経路は未検証。
+利用環境での実行時に確認すること
 (Phase 7 の実機確認と合わせて実施を推奨)。
 
 ## Phase 7: 結合テスト・パッケージング — ドキュメント/配布整備は完了、実機 E2E は未実施 (2026-09-23)
 
-- [ ] 実際の IMAP アカウント (Gmail/その他) を用いた E2E 確認 — 開発環境に
-  実アカウント・実 Jev API キーが無いため未実施。ユーザー環境での実施が必要
+- [ ] 実際の IMAP アカウント (Gmail/その他) を用いた E2E 確認
+  — 利用環境での実施が必要
   ([docs/specs/06-imap-manual-verification.md](../specs/06-imap-manual-verification.md) 参照)
 - [x] Windows/Linux 向けバイナリのビルド・配布方法整備
   (`cargo-dist` 等の外部ツールは導入せず、`.github/workflows/release.yml`

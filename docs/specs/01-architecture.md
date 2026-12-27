@@ -19,17 +19,20 @@ mailsentry/
 
 | モジュール | 責務 |
 |---|---|
-| `config` | `~/.mailsentry` ディレクトリの解決・作成、DB 接続の確立 |
-| `db` | スキーマ定義・マイグレーション・CRUD (アカウント/カテゴリ/設定/ログ) |
+| `paths` | `~/.mailsentry` ディレクトリの解決・作成、ファイル権限の設定 |
+| `db` | DB 接続の確立、スキーマ定義・マイグレーション (各テーブルの CRUD は
+  `accounts`・`categories`・`settings` などのモジュールが担う) |
 | `store` | 保存先の抽象化 (`Store` trait) と SQLite 実装。sorter・cli・`pipeline` は
   これを通して読み書きする ([ADR-0005](../adrs/0005-store-abstraction.md)) |
 | `mime` | メールの MIME・文字コードをデコードし、分類用テキストへ正規化する |
-| `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。バックエンドは
-  未確定事項 Q3 の結論により決定 |
+| `secret` | 認証情報 (IMAP パスワード, Jev API キー) の保存・取得。方式は
+  [ADR-0003](../adrs/0003-secret-storage.md) を参照 |
 | `imap_client` | IMAP 接続、フォルダ一覧取得、未処理メール取得、MOVE 操作 |
 | `jev_client` | Jev API 呼び出しの抽象化 (trait 化し、モック実装でテスト可能にする) |
 | `sorting` | 分類結果から振り分け先フォルダを決定するロジック (優先順位解決を含む) |
-| `logging` | 構造化ログ (tracing) の初期化、実行ログの DB 記録 |
+| `log` | 分類ログ (`classification_log`) の記録・参照 |
+| `lock` | 多重起動を防ぐロックファイル |
+| `pipeline` | 未処理メールの取得から分類・移動・記録までの一連の処理 |
 
 sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマや IMAP/Jev
 呼び出しロジックを再実装しない。
@@ -52,7 +55,7 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
         │ 5. ヘッダー+本文を正規化・(必要なら)トークン数に収まるよう要約/切詰め
         │ 6. Jev API 呼び出し (カテゴリごとに Noul 質問を構成)
         │ 7. しきい値判定 → マッチしたカテゴリ集合を得る
-        │ 8. 優先順位に基づき移動先フォルダを1つ決定 (Q5)
+        │ 8. 優先順位に基づき移動先フォルダを1つ決定
         │ 9. IMAP MOVE 実行 (フォルダが無ければ作成)
         │ 10. classification_log に結果を記録
         │ 11. 処理済み UID 区間を更新 (1通ごと)
@@ -60,18 +63,17 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
 [ロックファイル解放・終了コード返却]
 ```
 
-## 4. 想定クレート (実装時に選定)
+## 4. 主な依存クレート
 
-| 用途 | 候補 |
+| 用途 | クレート |
 |---|---|
-| IMAP | `imap` (同期) または `async-imap` |
+| IMAP | `imap` (同期) |
 | TLS | `rustls` (native-tls 依存を避けクロスプラットフォームを単純化) |
 | HTTP クライアント (Jev 呼び出し) | `reqwest` |
 | シリアライズ | `serde`, `serde_json` |
 | DB | `rusqlite` (`bundled` feature。[ADR-0001](../adrs/0001-storage-engine.md)) |
 | CLI パーサ | `clap` |
-| ログ | `tracing`, `tracing-subscriber` |
-| ローカル暗号化 (シークレット保護, [ADR-0003](../adrs/0003-secret-storage.md)) | `chacha20poly1305` 等 |
+| ローカル暗号化 (シークレット保護, [ADR-0003](../adrs/0003-secret-storage.md)) | `chacha20poly1305` |
 | エラー処理 | `thiserror` / `anyhow` |
 
 ## 5. 実行ファイルの配置とスケジューラ連携
@@ -80,5 +82,4 @@ sorter と cli はいずれも `mailsentry-core` に依存し、DB スキーマ�
   `%LOCALAPPDATA%\MailSentry\bin\`) に配置し、`schtasks` でタスク登録。
 - Linux: `mailsentry-sorter` を `~/.local/bin/` 等に配置し、crontab に登録。
 
-登録作業を設定プログラムがどこまで自動化するかは
-[04-scheduling.md](04-scheduling.md) および未確定事項 Q7 を参照。
+登録作業の自動化範囲は [04-scheduling.md](04-scheduling.md) #4 を参照。

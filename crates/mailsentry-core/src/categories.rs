@@ -1,6 +1,6 @@
 //! `categories` テーブルに対する CRUD (docs/specs/02-data-model.md #3)。
 //!
-//! ユーザーが CLI から自由にカテゴリを追加・編集・削除できることは確定要件
+//! ユーザーが CLI から自由にカテゴリを追加・編集・削除できる
 //! (docs/adrs/0004-category-rule-extensibility.md)。
 
 use rusqlite::{params, Connection, OptionalExtension, Row};

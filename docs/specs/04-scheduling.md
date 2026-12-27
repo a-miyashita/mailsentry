@@ -37,14 +37,13 @@
   */15 * * * * /home/<user>/.local/bin/mailsentry-sorter --config-dir "$HOME/.mailsentry" >> "$HOME/.mailsentry/logs/cron.log" 2>&1
   ```
 
-- systemd timer を使う選択肢もあるが、要件で明示的に cron が指定されているため
-  cron を第一実装とする。systemd timer 対応は将来拡張候補として ADR に記録する
+- systemd timer を使う選択肢もあるが、より広い環境で使える cron を第一実装とする。systemd timer 対応は将来拡張候補として ADR に記録する
   のみに留める。
 
 ## 4. 登録作業の自動化範囲
 
-設定プログラムが `schtasks` / `crontab` を直接実行してタスク登録まで行う
-(2026-09-23 のヒアリングで確定)。既定動作は自動登録 (`--apply` 相当) とし、
+設定プログラムが `schtasks` / `crontab` を直接実行してタスク登録まで行う。
+既定動作は自動登録とし、
 安全のため実行前に登録内容 (コマンド・間隔) を表示して確認を求める。
 確認なしで自動化したい場合や、内容だけ確認したい場合のために
 `--yes` (確認スキップ) と `--print-only` (表示のみで登録しない) の
