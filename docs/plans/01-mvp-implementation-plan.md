@@ -139,8 +139,7 @@ mailsentry-core のテストは計 57 件。ロック・振り分け・エラー
 - [x] Windows/Linux 向けバイナリのビルド・配布方法整備
   (`cargo-dist` 等の外部ツールは導入せず、`.github/workflows/release.yml`
   で `cargo build --release` + `actions/upload-artifact` によるシンプルな
-  構成とした。GitHub Releases への自動アップロードはリポジトリ公開時に
-  別途配線する)
+  構成とした。2026-12-27 に GitHub Releases への公開を追加)
 - [x] README・利用者向けセットアップ手順の整備
   ([docs/specs/07-user-guide.md](../specs/07-user-guide.md) を新規作成)
 

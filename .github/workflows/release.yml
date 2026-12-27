@@ -1,10 +1,8 @@
 name: Release
 
-# バージョンタグ (v*) の push、または手動実行でリリース用バイナリを
-# ビルドし、ワークフロー成果物としてアップロードする
-# (docs/plans/01-mvp-implementation-plan.md Phase 7)。
-# GitHub Releases への自動アップロードは、実際にリポジトリを公開する
-# 段階で別途配線する (現時点では artifact のダウンロードで代替)。
+# 配布用のファイルをビルドする。
+# - バージョンタグ (v*) の push: ビルドして GitHub Releases に公開する。
+# - 手動実行: ビルドだけを行う (ワークフローの成果物から取得できる)。
 
 on:
   push:
@@ -12,52 +10,165 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  # タグとプログラムのバージョンの食い違いを、ビルドの前に見つける。
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the tag with the workspace version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "mailsentry-core") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::タグ $GITHUB_REF_NAME が Cargo.toml のバージョン $version と一致しません"
+            exit 1
+          fi
+
+  # ローカル実行用 (SQLite)。
+  local:
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            asset_name: mailsentry-linux-x86_64
+            asset: mailsentry-linux-x86_64.tar.gz
           - os: windows-latest
-            asset_name: mailsentry-windows-x86_64
+            asset: mailsentry-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build release binaries
-        run: cargo build --release --workspace --verbose
-
+      - name: Build
+        run: cargo build --release --locked -p mailsentry-sorter -p mailsentry-cli
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          cp target/release/mailsentry-sorter target/release/mailsentry-cli dist/
-          cp README.md dist/
-          tar czf ${{ matrix.asset_name }}.tar.gz -C dist .
-
+          mkdir dist
+          cp target/release/mailsentry-sorter target/release/mailsentry-cli README.md dist/
+          tar czf ${{ matrix.asset }} -C dist .
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/mailsentry-sorter.exe dist/
-          Copy-Item target/release/mailsentry-cli.exe dist/
-          Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.asset_name }}.zip"
-
-      - name: Upload artifact (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/mailsentry-sorter.exe, target/release/mailsentry-cli.exe, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
-          path: ${{ matrix.asset_name }}.tar.gz
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
 
-      - name: Upload artifact (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+  # DynamoDB に設定を登録するための CLI。ディストリビューションや glibc の
+  # バージョンによらず動くよう、静的リンクにする。
+  cli-aws:
+    needs: check-version
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      ASSET: mailsentry-cli-aws-linux-x86_64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: ${{ matrix.asset_name }}
-          path: ${{ matrix.asset_name }}.zip
+          targets: x86_64-unknown-linux-musl
+      - name: Install the C compiler for musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" -p mailsentry-cli --features aws
+      - name: Check that it runs in another distribution
+        run: docker run --rm -v "$PWD/target/$TARGET/release:/b:ro" alpine /b/mailsentry-cli --version
+      - name: Package
+        run: tar czf "$ASSET" -C "target/$TARGET/release" mailsentry-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  # Lambda 関数にそのまま指定できる zip。
+  lambda:
+    needs: check-version
+    runs-on: ubuntu-latest
+    env:
+      ASSET: mailsentry-lambda-arm64.zip
+      ZIG: zig-x86_64-linux-0.17.1
+      ZIG_URL: https://ziglang.org/download/0.17.1
+      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+      CARGO_LAMBDA: cargo-lambda-v1.9.2.x86_64-unknown-linux-musl
+      CARGO_LAMBDA_URL: https://github.com/cargo-lambda/cargo-lambda/releases/download/v1.9.2
+      CARGO_LAMBDA_SHA256: b5c258c424ebaef39541c3641f33c51137ee6c426016f365628fedb2c737271d
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install Zig and cargo-lambda
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          mkdir "$tools" && cd "$tools"
+          curl -fsSL --retry 3 -O "$ZIG_URL/$ZIG.tar.xz" -O "$CARGO_LAMBDA_URL/$CARGO_LAMBDA.tar.gz"
+          printf '%s  %s\n' "$ZIG_SHA256" "$ZIG.tar.xz" \
+            "$CARGO_LAMBDA_SHA256" "$CARGO_LAMBDA.tar.gz" | sha256sum -c
+          tar xJf "$ZIG.tar.xz"
+          tar xzf "$CARGO_LAMBDA.tar.gz"
+          printf '%s\n' "$tools" "$tools/$ZIG" >> "$GITHUB_PATH"
+      - name: Build
+        run: cargo lambda build --release --locked --arm64 --output-format zip -p mailsentry-lambda --features aws
+      - name: Package
+        run: cp target/lambda/mailsentry-lambda/bootstrap.zip "$ASSET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  # ビルドした zip を、Lambda と同じ CPU と OS で起動してみる。
+  lambda-smoke-test:
+    needs: lambda
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mailsentry-lambda-arm64.zip
+      - name: Start the function and invoke it once
+        run: |
+          unzip -q mailsentry-lambda-arm64.zip -d function
+          # イメージに同梱のエミュレーターで呼び出す。テーブル名を渡さないので、
+          # 設定不足のエラーが返れば、起動して呼び出しを処理できている。
+          docker run -d --name function -p 9000:8080 \
+            -v "$PWD/function/bootstrap:/var/runtime/bootstrap:ro" \
+            public.ecr.aws/lambda/provided:al2023 handler
+          response=$(curl -sS --retry 10 --retry-all-errors --retry-delay 1 --max-time 30 \
+            http://127.0.0.1:9000/2015-03-31/functions/function/invocations -d '{}')
+          docker logs function
+          echo "$response"
+          grep -q MAILSENTRY_DYNAMODB_TABLE <<< "$response"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [local, cli-aws, lambda, lambda-smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes -- *
